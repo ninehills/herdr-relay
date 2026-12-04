@@ -1,6 +1,6 @@
 # Herdr Relay (`herdr-relay`) 端到端验收测试报告
 
-本报告记录针对 `/Users/cynic/src/ninehills/herdr-relay` 编译产物 `target/debug/herdr-relay` 与隔离 `hc 0.1.23` 实例执行 [E2E.md](file:///Users/cynic/src/ninehills/herdr-relay/e2e/E2E.md) 全部场景（`E2E-00`–`E2E-11`）的实测结果。
+本报告记录针对 `/Users/cynic/src/ninehills/herdr-relay` 编译产物 `target/debug/herdr-relay` 与隔离 `hc 0.1.23` 实例执行 [E2E.md](file:///Users/cynic/src/ninehills/herdr-relay/e2e/E2E.md) 全部场景（`E2E-00`–`E2E-12`）的实测结果。
 
 ---
 
@@ -13,24 +13,24 @@
 | 被测二进制 | `/Users/cynic/src/ninehills/herdr-relay/target/debug/herdr-relay` |
 | `hc` / `herdr-core` | `/Users/cynic/.local/bin/hc`（`hc 0.1.23`）、`/Users/cynic/.local/bin/herdr-core` |
 | Python 运行环境 | conda `dev`（`Python 3.12.16`，`OpenSSL 3.6.5 29 Sep 2026`，仅使用标准库） |
-| 沙箱隔离边界 | `E2E-00`–`E2E-10` 置于 `/tmp/hcr-e2e`，`E2E-11` 置于 `/tmp/hcr-e2e11`，`SSH_CONNECTION="127.0.0.1 1 127.0.0.1 2"`，未读写用户真实 `~/.config/herdr-relay` 与 `~/.local/state/herdr-relay` |
+| 沙箱隔离边界 | `E2E-00`–`E2E-10` 置于 `/tmp/hcr-e2e`，`E2E-11` 置于 `/tmp/hcr-e2e11`，`E2E-12` 置于 `/tmp/hcr-e2e12`，`SSH_CONNECTION="127.0.0.1 1 127.0.0.1 2"`，未读写用户真实 `~/.config/herdr-relay`、`~/.local/state/herdr-relay` 及 `~/Library/LaunchAgents/dev.herdr.relay.plist` |
 
 ---
 
 ## 2. 工作区基线检查
 
-在最新代码（包含 `connect dial` 开放 stdin 退出修复及 Windows `#[cfg(unix)]` 与 `Cargo.toml` 元数据更新后）上执行工作区全量基线检查，全部通过：
+在最新代码（包含三端结构化滚动日志、持久化中继服务、`host login --name` / `host rename`、Linux + macOS 四目标发布裁剪及跨 crate 集成测试）上执行工作区全量基线检查，全部通过：
 
 | 检查命令 | 退出码 | 结果明细 |
 | :--- | :---: | :--- |
 | `cargo fmt --all -- --check` | `0` | 格式检查通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 零警告 |
-| `cargo test --workspace` | `0` | **57 passed; 0 failed**（`integration`: 13，`herdr-relay-connect`: 13，`herdr-relay-core`: 12，`herdr-relay-host`: 8，`herdr-relay-server`: 11） |
+| `cargo test --workspace` | `0` | **85 passed; 0 failed**（`integration`: 18，`herdr-relay-connect`: 17，`herdr-relay-core`: 21，`herdr-relay-host`: 11，`herdr-relay-server`: 18 [`server_integration`: 11 + `logging_and_service`: 7]） |
 | `cargo build` | `0` | `target/debug/herdr-relay` 构建成功 |
 
 ---
 
-## 3. `E2E-00`–`E2E-11` 验收结果汇总
+## 3. `E2E-00`–`E2E-12` 验收结果汇总
 
 | 场景编号 | 对应 AC / 范围 | 核心验证项 | 结果 | 关键观测数据与证据 |
 | :--- | :---: | :--- | :---: | :--- |
@@ -46,8 +46,9 @@
 | `E2E-09` | AC #9 | `0700`/`0600` 权限、`argv` 与 `hc machine ls` 零密钥 | **PASS** | `r1/herdr-relay`、`r1/herdr-relay/tls`、`h/c/herdr-relay`、`c1/c/herdr-relay`、`bindings` 目录严格 `700`；`key.pem`、`access_token`、`state.json`、`host.json`、`relays.json`、`daemon.sock`、`bindings/*.json` 严格 `600`；4 个存活进程（`serve`/`host daemon`/`connect dial`）`ps -ww -eo pid=,args=` 与 `hc machine ls --json` 均零密钥泄露 |
 | `E2E-10` | Teardown | `detached` 状态、`connect rm`、全量清理无残留 | **PASS** | `C2` 手动 `hc machine rm` 后 `connect status --json` 返回 `detached`；`C1`/`C2` 执行 `connect rm` 清空绑定、`hc` 机器记录与 Host 侧 `clients`；全量停止进程并删除 `/tmp/hcr-e2e`，验证残留进程数 `= 0` 且 `/tmp/hcr-e2e` 不存在 |
 | `E2E-11` | README 补齐 | `HERDR_RELAY_TOKEN`、`--token`、`--tls-cert/key`、交互密码、二次复用、默认名、`--codes/--relay/--all`、`HERDR_RELAY_HC_BIN` | **PASS** | `R11A`（`HERDR_RELAY_TOKEN`）与 `R11B`（`--token`）日志均输出 `<configured via flag/env>` 且无明文、`ps -ww` 无明文；`R11C`（`--tls-cert/key`）SPKI `8024b13f28605700cead89294aea02c01fda168171a1dc61bc2535cb67abec84` 与 `openssl x509` 一致，首次无 `--token` PTY 触发 `Relay AccessToken:` 并登录成功；`connect add` 省略 `--name`/`--json` 生成规范化默认名 `taodemacbook-air.local` 并可执行 `hc exec`；活跃流运行中二次 `host login` 不中断既有流且 `box-a2` 新配对成功；`host revoke --codes --relay`、`--codes`、`--relay`（仅踢 `R11A`/`box-a`，`R11B`/`box-b` 正常）、`--all` 均生效；`PATH=/usr/bin:/bin` + `HERDR_RELAY_HC_BIN=/Users/cynic/.local/bin/hc` 返回 `needs_login`；清理 `/tmp/hcr-e2e11` 及残留 `host daemon` 后进程数 `= 0` |
+| `E2E-12` | 新特性全链路 | 三端滚动日志与零密钥脱敏、`host login --name`、`host rename`、`hc machine rename` 兼容、`relay` 持久化服务 | **PASS** | `relay.log` / `host.log` / `connect.log` 严格 `0600`（`logs/` `0700`），`serve` Banner / `host status` / `connect status` 展示精确 `Log file:`，完整记录 `started`/`host_registered`/`code_issued`/`pair_ready`/`pair_committed`/`bridge_closed`（`bytes_c2h=186 bytes_h2c=72 duration_ms=11`）/`host_renamed`/`client_revoked` 等事件且 11 项密钥零泄露；`connect dial` stdout 仅 `E12_DIAL_PURE\n` 且 stderr 为空；`host login --name devbox-a`（`host_id=h_7fded690f3fe7a4bbbca18026cd4d3fd`）注册并自动绑定 `C1`（`binding_id=b_721f155abe004616`），`host rename prodbox-b --json` 同步 `host.json`/`state.json` 并使 `C2` 默认绑定为 `prodbox-b`；`C1` 执行 `hc machine rename devbox-a prodbox-b` 后 `connect status` 保持 `connected`、`hc exec --on prodbox-b` 通过且 `connect rm prodbox-b` 彻底清除 `bindings/` 与 `hc` 条目；隔离 `relay status --json` 返回 `installed: false`（`platform: launchd`），`HERDR_RELAY_STATE_DIR` + `HERDR_RELAY_LOG_NO_STDERR=1` stderr 为空，`macos_relay_service_enable_status_disable` 通过（1 passed）；清理 `/tmp/hcr-e2e12` 后零残留且未触碰用户 `~/Library/LaunchAgents/dev.herdr.relay.plist` |
 
-上述 `E2E-00`–`E2E-11` 全部通过，已实现 [README.md](file:///Users/cynic/src/ninehills/herdr-relay/README.md) 全部用户命令、参数与环境变量的 100% 端到端覆盖（见 [E2E.md](file:///Users/cynic/src/ninehills/herdr-relay/e2e/E2E.md)《README ↔ E2E 覆盖对照表》）。
+上述 `E2E-00`–`E2E-12` 全部通过，已实现 [README.md](file:///Users/cynic/src/ninehills/herdr-relay/README.md) 与 [README.zh-CN.md](file:///Users/cynic/src/ninehills/herdr-relay/README.zh-CN.md) 全部用户命令、参数与环境变量的 100% 端到端覆盖（见 [E2E.md](file:///Users/cynic/src/ninehills/herdr-relay/e2e/E2E.md)《README ↔ E2E 覆盖对照表》）。
 
 ---
 
@@ -68,3 +69,4 @@
 3. **`hc connect` Framed Mode 握手格式（`E2E-06` L819）**：`hc connect`（`0.1.23`）要求标准 JSON-RPC 2.0 请求，原文 `hello {"framed":true}\n` 会被 `hc connect` 返回 `-32700 parse_error` 且不进入 Framed Mode；执行时发送标准 JSON-RPC 请求 `{"jsonrpc":"2.0","id":1,"method":"hello","params":{"framed":true}}\n` 并校验返回 `result.framed == true`，随后完成精确 `16,777,225` B Framed Mode 无损往返。
 4. **`hc attach` 断线表现（`E2E-07` L1024–1035）**：实测 `hc 0.1.23` 的 `hc attach` 在远端通道断开时不会主动退出进程，而是在 `18.8ms`（另有单测采样 `22.8ms`）内向 PTY 输出 `\x18\r\x1b[0m\x1b[2K[line to host-r1 lost; reconnecting...]` 并保持界面等待重连或 `Ctrl+\` 分离；同时独立 `connect dial` 流在 `18.8ms` 内退出且 `hc machine ls` 立即转为 `needs_login`。执行时改为在 1s 内校验 PTY 收到 `lost` 断线通知后发送 `\x1c` 干净分离。
 5. **`E2E-11` 清理观察（L1944–1955）**：执行 `host revoke --all` 后 `herdr-relay host daemon`（仅余 CLI 参数 `herdr-relay host daemon`，无 `/tmp/hcr-e2e11` 字串）未被 `lsof +D /tmp/hcr-e2e11` 与 `pkill -f /tmp/hcr-e2e11` 命中；同时 `bash` `set -e` 下 `! pgrep -f "$BIN"` 返回非零不触发 `errexit`。已显式终止该 `host daemon` 进程并确认全部隔离进程清零。
+6. **`E2E-12` 管道 stdin 与 heredoc 适配（L2277、L2397）**：原脚本 `cmd | "$PY3" - ... <<'PY'` 中 `<<'PY'` 会覆盖管道 `stdin` 导致 `json.load(sys.stdin)` 读到 EOF；执行时在不修改任何断言的前提下改用变量捕获 `stdout` 后通过 `sys.argv` 传参，全部断言均一次通过。

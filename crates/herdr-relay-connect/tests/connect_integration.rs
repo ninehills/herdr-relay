@@ -9,20 +9,22 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use herdr_relay_connect::{
     ConnectConfig, ConnectError, ConnectStatusReport, PairOptions, PairResult, build_via_target,
-    collect_connect_status, dial_with_io, format_pair_result, format_status_report,
-    hc_machine_login, hc_machine_ls, hc_machine_rm, pair_machine, run_connect_rm,
+    collect_connect_status, dial_with_io, extract_binding_id_from_via_target, format_pair_result,
+    format_status_report, hc_machine_login, hc_machine_ls, hc_machine_rm, pair_machine,
+    run_connect_rm,
 };
 use herdr_relay_core::base62::encode_pairing;
 use herdr_relay_core::crypto::{
     DataResponder, PairMsg2, PairResponder, generate_noise_keypair, random_b64url, random_bytes,
 };
 use herdr_relay_core::error::{CoreError, ErrorCode};
+use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::protocol::{
     ClientStreamMsg, ClientStreamServerMsg, PATH_CLIENT_STREAM, PATH_PAIR, PairClientMsg,
     PairServerMsg, SubFrame, chunk_subframes,
 };
 use herdr_relay_core::storage::{
-    BindingFile, STORAGE_VERSION, binding_path, bindings_dir, now_unix,
+    BindingFile, STORAGE_VERSION, binding_path, bindings_dir, list_bindings, now_unix,
 };
 use herdr_relay_core::tls::{
     build_server_tls_config, generate_self_signed_cert, install_crypto_provider,
@@ -61,6 +63,7 @@ fn test_heartbeat() -> WsHeartbeatConfig {
 }
 
 fn make_config(config_dir: PathBuf, hc_bin: PathBuf, self_exe: PathBuf) -> ConnectConfig {
+    let log_path = config_dir.join("logs").join("connect.log");
     ConnectConfig {
         config_dir,
         hc_bin,
@@ -70,6 +73,12 @@ fn make_config(config_dir: PathBuf, hc_bin: PathBuf, self_exe: PathBuf) -> Conne
         ws_limits: test_limits(),
         pair_timeout: Duration::from_secs(5),
         unbind_timeout: Duration::from_secs(2),
+        log: LogConfig {
+            path: log_path,
+            max_bytes: 1024 * 1024,
+            max_files: 3,
+            mirror_stderr: false,
+        },
     }
 }
 
@@ -1054,6 +1063,48 @@ async fn dial_auth_vs_transport_errors_and_heartbeat_timeout() -> TestResult {
     Ok(())
 }
 
+fn assert_status_formatting(
+    report: &ConnectStatusReport,
+    config: &ConnectConfig,
+    spki_fp: SpkiFingerprint,
+    b1: &BindingId,
+    b2: &BindingId,
+) -> TestResult {
+    let table = format_status_report(report, false)?;
+    check(
+        table.contains("NAME") && table.contains("TLS PIN") && table.contains("BINDING"),
+        "headers required",
+    )?;
+    check(
+        table.contains(&spki_fp.abbreviated()) && table.contains("webpki"),
+        "pin formats required",
+    )?;
+    check(
+        table.contains(b1.as_str()) && table.contains(b2.as_str()),
+        "binding IDs required",
+    )?;
+    check(
+        table.contains(&format!("Log file: {}", config.log.path.display())),
+        "status text must display log_file footer",
+    )?;
+
+    let json_text = format_status_report(report, true)?;
+    let parsed: ConnectStatusReport = serde_json::from_str(&json_text)?;
+    check(
+        parsed == *report && json_text.contains(&spki_fp.to_hex()),
+        "json must hold full 64-hex SPKI",
+    )?;
+    check(
+        parsed.log_file.as_ref() == Some(&config.log.path),
+        "status json must hold log_file",
+    )?;
+    check(
+        !json_text.contains("reconnect_token") && !json_text.contains("csk"),
+        "no secrets in status json",
+    )?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn connect_status_table_json_and_detached_state() -> TestResult {
@@ -1092,30 +1143,12 @@ async fn connect_status_table_json_and_detached_state() -> TestResult {
         m2.name == "gpu-server" && m2.state == "detached",
         "gpu-server should be detached",
     )?;
-
-    let table = format_status_report(&report, false)?;
-    check(
-        table.contains("NAME") && table.contains("TLS PIN") && table.contains("BINDING"),
-        "headers required",
-    )?;
-    check(
-        table.contains(&server.spki_fp.abbreviated()) && table.contains("webpki"),
-        "pin formats required",
-    )?;
-    check(
-        table.contains(b1.binding_id.as_str()) && table.contains(b2.binding_id.as_str()),
-        "binding IDs required",
-    )?;
-
-    let json_text = format_status_report(&report, true)?;
-    let parsed: ConnectStatusReport = serde_json::from_str(&json_text)?;
-    check(
-        parsed == report && json_text.contains(&server.spki_fp.to_hex()),
-        "json must hold full 64-hex SPKI",
-    )?;
-    check(
-        !json_text.contains("reconnect_token") && !json_text.contains("csk"),
-        "no secrets in status json",
+    assert_status_formatting(
+        &report,
+        &config,
+        server.spki_fp,
+        &b1.binding_id,
+        &b2.binding_id,
     )?;
 
     server.stop();
@@ -1264,6 +1297,373 @@ async fn dial_exits_promptly_when_stdin_stays_open() -> TestResult {
         String::from_utf8(stdout_buf)? == "open-stdin-ok\n",
         "expected stdout before exit",
     )?;
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn extract_binding_id_from_via_target_parses_unix_windows_and_rejects_invalid() -> TestResult {
+    let bid = BindingId::parse("b_0123456789abcdef")?;
+    let unix_simple = format!("'/opt/herdr-relay' connect dial {bid}");
+    let unix_spaces_quotes = format!("'/tmp/o'\\''reilly dir/herdr-relay' connect dial {bid}");
+    let unix_nested_marker = format!("'/tmp/my connect dial dir/herdr-relay' connect dial {bid}\n");
+    let windows_quoted =
+        format!("\"C:\\Program Files\\herdr-relay\\herdr-relay.exe\" connect dial {bid}");
+
+    check(
+        extract_binding_id_from_via_target(&unix_simple) == Some(bid.clone()),
+        "simple unix target must parse",
+    )?;
+    check(
+        extract_binding_id_from_via_target(&unix_spaces_quotes) == Some(bid.clone()),
+        "unix target with spaces and single quotes must parse",
+    )?;
+    check(
+        extract_binding_id_from_via_target(&unix_nested_marker) == Some(bid.clone()),
+        "unix target containing marker in path must parse tail",
+    )?;
+    check(
+        extract_binding_id_from_via_target(&windows_quoted) == Some(bid.clone()),
+        "windows double-quoted target must parse",
+    )?;
+    let built = build_via_target(Path::new("/tmp/o'reilly dir/herdr-relay"), &bid);
+    check(
+        extract_binding_id_from_via_target(&built) == Some(bid),
+        "build_via_target output must roundtrip",
+    )?;
+
+    for bad in [
+        "",
+        "user@example.com",
+        "'/opt/herdr-relay' connect dial not_a_binding",
+        "'/opt/herdr-relay' connect dial b_0123456789abcdef extra",
+        "'/opt/herdr-relay' connect dial B_0123456789ABCDEF",
+    ] {
+        check(
+            extract_binding_id_from_via_target(bad).is_none(),
+            &format!("invalid target must return None: {bad}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_renamed_hc_state(state_path: &Path, name: &str, state: &str, target: &str) -> TestResult {
+    let payload = serde_json::json!({
+        "machines": [{
+            "name": name,
+            "state": state,
+            "via": true,
+            "target": target,
+            "id": "0123456789abcdef0123456789abcdef",
+            "host": "remote-devbox",
+            "version": "0.1.23"
+        }]
+    });
+    fs::write(state_path, serde_json::to_string(&payload)?)?;
+    Ok(())
+}
+
+fn assert_log_contains_all(log_text: &str, needles: &[&str]) -> TestResult {
+    for needle in needles {
+        check(
+            log_text.contains(needle),
+            &format!("expected connect.log to contain '{needle}'"),
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_log_contains_none(log_text: &str, forbidden: &[&str]) -> TestResult {
+    for secret in forbidden {
+        check(
+            !secret.is_empty() && !log_text.contains(secret),
+            "secret leaked into connect.log",
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_dial_logging_scenarios(
+    config: &ConnectConfig,
+    state: &TestRelayState,
+    binding_id: &BindingId,
+    secret_cmd: &str,
+    secret_stdin: &[u8],
+) -> TestResult {
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let code = dial_with_io(
+        config,
+        binding_id,
+        Some(secret_cmd.to_owned()),
+        secret_stdin,
+        &mut stdout_buf,
+        &mut stderr_buf,
+    )
+    .await;
+    check(code == 0, "dial echo must exit 0")?;
+    check(
+        stdout_buf == secret_stdin,
+        "dial stdout must contain only payload",
+    )?;
+    check(
+        String::from_utf8(stderr_buf)? == "remote-err\n",
+        "dial stderr must never contain log lines",
+    )?;
+
+    *state.stream_behavior.lock().await = StreamBehavior::RelayError(ErrorCode::ClientRevoked);
+    let (rev_code, rev_stderr) = dial_empty_stdin(config, binding_id).await?;
+    check(
+        rev_code == 255
+            && rev_stderr.contains("Permission denied (publickey)")
+            && !rev_stderr.contains("event="),
+        "auth failure stderr must stay free of structured logs",
+    )?;
+
+    let missing_id = BindingId::generate()?;
+    let (missing_code, _) = dial_empty_stdin(config, &missing_id).await?;
+    check(missing_code == 255, "missing binding must exit 255")?;
+    Ok(())
+}
+
+fn assert_connect_log_contents(
+    log_path: &Path,
+    binding_id: &BindingId,
+    forbidden: &[&str],
+) -> TestResult {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let log_mode = fs::metadata(log_path)?.permissions().mode() & 0o777;
+        check(log_mode == 0o600, "connect.log must be mode 0600")?;
+    }
+    let log_text = fs::read_to_string(log_path)?;
+    assert_log_contains_all(
+        &log_text,
+        &[
+            "connect.pair event=pair_started",
+            "connect.pair event=pair_failed",
+            "connect.pair event=pair_succeeded",
+            "connect.dial event=dial_started",
+            "has_remote_cmd=true",
+            "connect.dial event=dial_connected",
+            "handshake_ms=",
+            "connect.dial event=dial_closed",
+            "bytes_tx=26",
+            "bytes_rx=37",
+            "reason=remote_exit",
+            "connect.dial event=dial_auth_failed",
+            "stage=relay_auth",
+            "reason=client_revoked",
+            "connect.dial event=dial_transport_failed",
+            "connect.rm event=machine_removed",
+            &format!("binding_id={binding_id}"),
+        ],
+    )?;
+    assert_log_contains_none(&log_text, forbidden)
+}
+
+fn build_bad_pairing(
+    server: &TestRelayServer,
+    state: &TestRelayState,
+) -> Result<String, CoreError> {
+    encode_pairing(&PairingPayload {
+        v: PAIRING_VERSION,
+        url: server.relay_url()?,
+        fp: Some(server.spki_fp),
+        code: SecretString::new("bad-secret-code-xyz".to_owned()),
+        hpk: state.host_noise_pk,
+        psk: state.expected_psk.clone(),
+        host: "devbox".to_owned(),
+        exp: now_unix() + 600,
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connect_logging_events_zero_secrets_and_dial_stdio_isolation() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cfg_dir = tmp.path().join("cfg");
+    let hc_bin = write_hc_harness(
+        tmp.path(),
+        &tmp.path().join("hc.log"),
+        &tmp.path().join("hc-state.json"),
+        "connected",
+    )?;
+    let mut config = make_config(cfg_dir.clone(), hc_bin, PathBuf::from("/opt/herdr-relay"));
+    config.log.mirror_stderr = true;
+
+    let state = TestRelayState::new(StreamBehavior::Echo {
+        exit_code: 0,
+        stderr_text: "remote-err\n".to_owned(),
+    })?;
+    let server = start_test_relay(Arc::clone(&state)).await?;
+    let valid_pairing = server.pairing_string(Some(server.spki_fp), "devbox", now_unix() + 600)?;
+    let bad_pairing = build_bad_pairing(&server, &state)?;
+    check(
+        pair_machine(&config, &bad_pairing, &plain_pair_opts(None, false, false))
+            .await
+            .is_err(),
+        "bad pairing code must fail",
+    )?;
+
+    let paired = pair_machine(
+        &config,
+        &valid_pairing,
+        &plain_pair_opts(None, false, false),
+    )
+    .await?;
+    let binding = BindingFile::load(&cfg_dir, &paired.binding_id)?;
+    let secret_cmd = "SECRET_CMD_TOKEN_12345";
+    let secret_stdin = b"SECRET_STDIN_PAYLOAD_98765";
+    run_dial_logging_scenarios(
+        &config,
+        &state,
+        &paired.binding_id,
+        secret_cmd,
+        secret_stdin,
+    )
+    .await?;
+
+    *state.stream_behavior.lock().await = StreamBehavior::ObserveUnbind;
+    let rm_res = run_connect_rm(&config, "devbox").await?;
+    check(
+        rm_res.removed_binding == Some(paired.binding_id.clone()),
+        "rm must remove binding",
+    )?;
+
+    let forbidden = [
+        valid_pairing.as_str(),
+        bad_pairing.as_str(),
+        state.expected_code.as_str(),
+        "bad-secret-code-xyz",
+        binding.reconnect_token.expose(),
+        secret_cmd,
+        "SECRET_STDIN_PAYLOAD_98765",
+    ];
+    assert_connect_log_contents(&config.log.path, &paired.binding_id, &forbidden)?;
+    server.stop();
+    Ok(())
+}
+
+async fn assert_renamed_status_readonly(
+    config: &ConnectConfig,
+    binding_id: &BindingId,
+    expected_live_name: &str,
+    expected_disk_name: &str,
+) -> TestResult {
+    let report = collect_connect_status(config).await?;
+    check(report.machines.len() == 1, "expected 1 status entry")?;
+    let entry = report.machines.first().ok_or("missing status entry")?;
+    check(
+        entry.name == expected_live_name && entry.state == "connected",
+        "renamed machine must show live hc name and state, not detached",
+    )?;
+    check(
+        BindingFile::load(&config.config_dir, binding_id)?.machine_name == expected_disk_name,
+        "connect status must remain read-only",
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hc_machine_rename_status_replace_and_rm() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cfg_dir = tmp.path().join("cfg");
+    let state_path = tmp.path().join("hc-state.json");
+    let hc_bin = write_hc_harness(
+        tmp.path(),
+        &tmp.path().join("hc.log"),
+        &state_path,
+        "connected",
+    )?;
+    let config = make_config(
+        cfg_dir.clone(),
+        hc_bin.clone(),
+        PathBuf::from("/opt/herdr-relay"),
+    );
+
+    let state = TestRelayState::new(StreamBehavior::ObserveUnbind)?;
+    let server = start_test_relay(Arc::clone(&state)).await?;
+    let pairing = server.pairing_string(Some(server.spki_fp), "devbox", now_unix() + 600)?;
+
+    let first = pair_machine(&config, &pairing, &plain_pair_opts(None, false, false)).await?;
+    let original_via = build_via_target(&config.self_exe, &first.binding_id);
+
+    write_renamed_hc_state(&state_path, "prodbox", "connected", &original_via)?;
+    assert_renamed_status_readonly(&config, &first.binding_id, "prodbox", "devbox").await?;
+
+    let replaced = pair_machine(
+        &config,
+        &pairing,
+        &plain_pair_opts(Some("prodbox"), true, false),
+    )
+    .await?;
+    check(
+        replaced.binding_id == first.binding_id && list_bindings(&cfg_dir)?.len() == 1,
+        "replace on renamed machine must reuse binding_id without orphaning",
+    )?;
+    check(
+        BindingFile::load(&cfg_dir, &first.binding_id)?.machine_name == "prodbox",
+        "replace must update stored machine_name in place",
+    )?;
+
+    write_renamed_hc_state(&state_path, "finalbox", "connected", &original_via)?;
+    let rm_res = run_connect_rm(&config, "finalbox").await?;
+    check(
+        rm_res.removed_binding == Some(first.binding_id.clone())
+            && rm_res.removed_hc_machine
+            && rm_res.remote_notified
+            && !binding_path(&cfg_dir, &first.binding_id).exists()
+            && hc_machine_ls(&hc_bin).await?.is_empty(),
+        "connect rm <new_name> must delete binding, notify remote, and remove hc entry",
+    )?;
+
+    server.stop();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hc_machine_rename_rm_by_old_name_cleans_live_hc_entry() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cfg_dir = tmp.path().join("cfg");
+    let state_path = tmp.path().join("hc-state.json");
+    let hc_bin = write_hc_harness(
+        tmp.path(),
+        &tmp.path().join("hc.log"),
+        &state_path,
+        "connected",
+    )?;
+    let config = make_config(
+        cfg_dir.clone(),
+        hc_bin.clone(),
+        PathBuf::from("/opt/herdr-relay"),
+    );
+
+    let state = TestRelayState::new(StreamBehavior::ObserveUnbind)?;
+    let server = start_test_relay(Arc::clone(&state)).await?;
+    let pairing = server.pairing_string(Some(server.spki_fp), "oldbox", now_unix() + 600)?;
+
+    let first = pair_machine(&config, &pairing, &plain_pair_opts(None, false, false)).await?;
+    let original_via = build_via_target(&config.self_exe, &first.binding_id);
+    write_renamed_hc_state(&state_path, "newbox", "connected", &original_via)?;
+
+    let rm_res = run_connect_rm(&config, "oldbox").await?;
+    check(
+        rm_res.removed_binding == Some(first.binding_id.clone()) && rm_res.removed_hc_machine,
+        "connect rm <old_name> must resolve and remove renamed live hc machine",
+    )?;
+    check(
+        !binding_path(&cfg_dir, &first.binding_id).exists(),
+        "binding file must be removed",
+    )?;
+    check(
+        hc_machine_ls(&hc_bin).await?.is_empty(),
+        "renamed hc machine must be removed",
+    )?;
+
     server.stop();
     Ok(())
 }

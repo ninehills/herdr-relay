@@ -207,6 +207,7 @@ fn spawn_dial_child(
     Ok(Command::new(bin_path())
         .args(["connect", "dial", binding_id, remote_cmd])
         .env("XDG_CONFIG_HOME", ctrl_xdg)
+        .env("HERDR_RELAY_STATE_DIR", ctrl_xdg.join("herdr-relay-state"))
         .env_remove("XDG_RUNTIME_DIR")
         .env("HERDR_RELAY_HC_BIN", hc_bin)
         .env_remove("HERDR_RELAY_TOKEN")
@@ -232,6 +233,10 @@ async fn spawn_host_daemon_process(xdg_config: &Path, hc_bin: &Path) -> TestResu
         Command::new(bin_path())
             .args(["host", "daemon"])
             .env("XDG_CONFIG_HOME", xdg_config)
+            .env(
+                "HERDR_RELAY_STATE_DIR",
+                xdg_config.join("herdr-relay-state"),
+            )
             .env_remove("XDG_RUNTIME_DIR")
             .env("HERDR_RELAY_HC_BIN", hc_bin)
             .env_remove("HERDR_RELAY_TOKEN")

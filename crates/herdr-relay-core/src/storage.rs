@@ -15,7 +15,7 @@ use crate::crypto::{
 use crate::error::CoreError;
 use crate::types::{
     BindingId, ClientId, HostId, KeyBytes32, RelayUrl, SecretBytes32, SecretString,
-    SpkiFingerprint, opt_spki_fingerprint,
+    SpkiFingerprint, is_valid_machine_name, opt_spki_fingerprint,
 };
 
 pub const STORAGE_VERSION: u32 = 1;
@@ -49,8 +49,17 @@ pub fn config_dir() -> Result<PathBuf, CoreError> {
     Ok(PathBuf::from(appdata).join("herdr-relay"))
 }
 
-#[cfg(unix)]
 pub fn state_dir() -> Result<PathBuf, CoreError> {
+    if let Ok(override_dir) = env::var("HERDR_RELAY_STATE_DIR")
+        && !override_dir.is_empty()
+    {
+        return Ok(PathBuf::from(override_dir));
+    }
+    default_state_dir()
+}
+
+#[cfg(unix)]
+fn default_state_dir() -> Result<PathBuf, CoreError> {
     if let Ok(xdg) = env::var("XDG_STATE_HOME")
         && !xdg.is_empty()
     {
@@ -70,7 +79,7 @@ pub fn state_dir() -> Result<PathBuf, CoreError> {
 }
 
 #[cfg(windows)]
-pub fn state_dir() -> Result<PathBuf, CoreError> {
+fn default_state_dir() -> Result<PathBuf, CoreError> {
     let local = env::var("LOCALAPPDATA").map_err(|_| {
         CoreError::InvalidInput("LOCALAPPDATA environment variable is not set".to_owned())
     })?;
@@ -129,6 +138,22 @@ pub fn relay_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join("state.json")
 }
 
+pub fn logs_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("logs")
+}
+
+pub fn relay_log_path(state_dir: &Path) -> PathBuf {
+    logs_dir(state_dir).join("relay.log")
+}
+
+pub fn host_log_path(state_dir: &Path) -> PathBuf {
+    logs_dir(state_dir).join("host.log")
+}
+
+pub fn connect_log_path(state_dir: &Path) -> PathBuf {
+    logs_dir(state_dir).join("connect.log")
+}
+
 pub fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
@@ -147,11 +172,28 @@ pub fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
 }
 
 pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CoreError::InvalidInput("target file path has no parent".to_owned()))?;
+    let parent = parent_dir(path)?;
     ensure_dir_0700(parent)?;
+    write_atomic_with_mode(path, parent, bytes, 0o600)
+}
 
+pub fn write_atomic_0644(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = parent_dir(path)?;
+    fs::create_dir_all(parent)?;
+    write_atomic_with_mode(path, parent, bytes, 0o644)
+}
+
+fn parent_dir(path: &Path) -> Result<&Path, CoreError> {
+    path.parent()
+        .ok_or_else(|| CoreError::InvalidInput("target file path has no parent".to_owned()))
+}
+
+fn write_atomic_with_mode(
+    path: &Path,
+    parent: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), CoreError> {
     let suffix = hex::encode(random_bytes::<8>()?);
     let base_name = path
         .file_name()
@@ -159,7 +201,7 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         .unwrap_or("file");
     let tmp_path = parent.join(format!(".{base_name}.tmp.{suffix}"));
 
-    let write_res = write_temp_file_0600(&tmp_path, bytes);
+    let write_res = write_temp_file_with_mode(&tmp_path, bytes, mode);
     if let Err(err) = write_res {
         drop(fs::remove_file(&tmp_path));
         return Err(err);
@@ -172,13 +214,13 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn write_temp_file_0600(tmp_path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+fn write_temp_file_with_mode(tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
     let mut file = opts.open(tmp_path)?;
     file.write_all(bytes)?;
@@ -186,8 +228,10 @@ fn write_temp_file_0600(tmp_path: &Path, bytes: &[u8]) -> Result<(), CoreError> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(())
 }
 
@@ -211,6 +255,8 @@ pub struct HostIdentityFile {
     pub host_auth_pk: KeyBytes32,
     pub host_noise_sk: SecretBytes32,
     pub host_noise_pk: KeyBytes32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
 }
 
 fn check_storage_version(version: u32) -> Result<(), CoreError> {
@@ -235,6 +281,7 @@ impl HostIdentityFile {
             host_auth_pk: auth_public,
             host_noise_sk: noise_secret,
             host_noise_pk: noise_public,
+            host_name: None,
         })
     }
 
@@ -263,7 +310,20 @@ impl HostIdentityFile {
                 "host.json host_noise_pk does not match host_noise_sk".to_owned(),
             ));
         }
+        if let Some(name) = &self.host_name
+            && !is_valid_machine_name(name)
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "host.json host_name '{name}' is not a valid machine name"
+            )));
+        }
         Ok(())
+    }
+
+    pub fn save(&self, config_dir: &Path) -> Result<(), CoreError> {
+        self.verify()?;
+        let path = host_identity_path(config_dir);
+        write_json_atomic_0600(&path, self)
     }
 
     pub fn load_or_create(config_dir: &Path) -> Result<Self, CoreError> {
@@ -435,6 +495,8 @@ pub struct RelayClientRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayHostRecord {
     pub host_auth_pk: KeyBytes32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub clients: BTreeMap<ClientId, RelayClientRecord>,
 }
 

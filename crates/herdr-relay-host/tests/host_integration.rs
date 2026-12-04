@@ -12,16 +12,19 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use herdr_relay_core::base62::decode_pairing;
 use herdr_relay_core::crypto::{
-    DataInitiator, PairInitiator, PairMsg1, b64url_decode_64, generate_noise_keypair,
-    random_b64url, random_bytes, sha256_hex, verify_host_challenge,
+    DataInitiator, PairInitiator, PairMsg1, b64url_decode_64, b64url_encode,
+    generate_noise_keypair, random_b64url, random_bytes, sha256_hex, verify_host_challenge,
 };
 use herdr_relay_core::error::ErrorCode;
 use herdr_relay_core::ipc::{HostDaemonRequest, HostDaemonResponse};
+use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::protocol::{
     HostControlMsg, HostStreamMsg, HostStreamServerMsg, PATH_HOST_CONTROL, PATH_HOST_STREAM_PREFIX,
     ServerControlMsg, StreamKind, SubFrame, chunk_subframes,
 };
-use herdr_relay_core::storage::{RelaysFile, host_identity_path, now_unix, relays_path};
+use herdr_relay_core::storage::{
+    HostIdentityFile, RelaysFile, host_identity_path, now_unix, read_json, relays_path,
+};
 use herdr_relay_core::tls::{
     build_server_tls_config, generate_self_signed_cert, install_crypto_provider,
 };
@@ -30,10 +33,10 @@ use herdr_relay_core::types::{
 };
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits, WsStream, WsTransport};
 use herdr_relay_host::cli::{
-    HostLoginIo, run_host_login_with_io, run_host_revoke_to, run_host_status_to,
+    HostLoginIo, run_host_login_with_io, run_host_rename_to, run_host_revoke_to, run_host_status_to,
 };
 use herdr_relay_host::config::{
-    HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRevokeArgs, HostStatusArgs,
+    HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRenameArgs, HostRevokeArgs, HostStatusArgs,
 };
 use herdr_relay_host::daemon::{RunningHostDaemon, start_daemon};
 use herdr_relay_host::error::HostError;
@@ -84,10 +87,20 @@ impl TestSandbox {
         self.dir.join("d.sock")
     }
 
+    fn log_path(&self) -> PathBuf {
+        self.dir.join("logs").join("host.log")
+    }
+
     fn daemon_config(&self, hc_bin: PathBuf) -> HostDaemonConfig {
         HostDaemonConfig {
             config_dir: self.config_dir(),
             socket_path: self.socket_path(),
+            log: LogConfig {
+                path: self.log_path(),
+                max_bytes: 1024 * 1024,
+                max_files: 3,
+                mirror_stderr: false,
+            },
             connect_timeout: Duration::from_secs(5),
             heartbeat: WsHeartbeatConfig::new(Duration::from_secs(25), Duration::from_secs(15)),
             reconnect_initial: Duration::from_millis(80),
@@ -103,6 +116,7 @@ impl TestSandbox {
         HostCliConfig {
             config_dir: self.config_dir(),
             socket_path: self.socket_path(),
+            log_path: self.log_path(),
             connect_timeout: Duration::from_secs(5),
             ipc_timeout: Duration::from_secs(5),
             daemon_start_timeout: Duration::from_secs(5),
@@ -118,6 +132,8 @@ impl Drop for TestSandbox {
 }
 
 struct RelayEvents {
+    registered_host_names: Vec<Option<String>>,
+    renamed_host_names: Vec<String>,
     reconciles: Vec<Vec<ClientId>>,
     pair_commits: Vec<ClientId>,
     revoked_clients: Vec<ClientId>,
@@ -128,6 +144,8 @@ struct RelayEvents {
 impl RelayEvents {
     fn empty() -> Self {
         Self {
+            registered_host_names: Vec::new(),
+            renamed_host_names: Vec::new(),
             reconciles: Vec::new(),
             pair_commits: Vec::new(),
             revoked_clients: Vec::new(),
@@ -233,11 +251,37 @@ impl TestRelay {
             .lock()
             .map_err(|_| "relay events poisoned")?;
         Ok(RelayEventsSnapshot {
+            registered_host_names: guard.registered_host_names.clone(),
+            renamed_host_names: guard.renamed_host_names.clone(),
             reconciles: guard.reconciles.clone(),
             pair_commits: guard.pair_commits.clone(),
             revoked_clients: guard.revoked_clients.clone(),
             revoke_all_codes_count: guard.revoke_all_codes_count,
         })
+    }
+
+    async fn wait_for_registered_host_name(&self, target: &str) -> TestResult {
+        wait_until("registered_host_name", || {
+            let snap = self.snapshot_events()?;
+            let found = snap
+                .registered_host_names
+                .iter()
+                .any(|item| item.as_deref() == Some(target));
+            Ok(found.then_some(()))
+        })
+        .await
+    }
+
+    async fn wait_for_renamed_host(&self, target: &str) -> TestResult {
+        wait_until("renamed_host", || {
+            let snap = self.snapshot_events()?;
+            Ok(snap
+                .renamed_host_names
+                .iter()
+                .any(|item| item == target)
+                .then_some(()))
+        })
+        .await
     }
 
     async fn wait_for_reconcile_count(&self, target: usize) -> TestResult<Vec<Vec<ClientId>>> {
@@ -272,6 +316,8 @@ impl TestRelay {
 }
 
 struct RelayEventsSnapshot {
+    registered_host_names: Vec<Option<String>>,
+    renamed_host_names: Vec<String>,
     reconciles: Vec<Vec<ClientId>>,
     pair_commits: Vec<ClientId>,
     revoked_clients: Vec<ClientId>,
@@ -357,7 +403,7 @@ async fn handle_relay_control(
     shutdown_rx: watch::Receiver<bool>,
 ) -> TestResult {
     let nonce_bytes = random_bytes::<32>()?;
-    let nonce = herdr_relay_core::crypto::b64url_encode(&nonce_bytes);
+    let nonce = b64url_encode(&nonce_bytes);
     send_ctrl(&mut ws, &ServerControlMsg::Challenge { nonce }).await?;
 
     let reg = recv_ctrl(&mut ws).await?;
@@ -366,6 +412,7 @@ async fn handle_relay_control(
         host_id,
         host_auth_pk,
         sig,
+        host_name,
     } = reg
     else {
         return Ok(());
@@ -383,6 +430,9 @@ async fn handle_relay_control(
     }
     let sig_bytes = b64url_decode_64(&sig)?;
     verify_host_challenge(&host_auth_pk, &nonce_bytes, &host_id, &sig_bytes)?;
+    if let Ok(mut guard) = state.events.lock() {
+        guard.registered_host_names.push(host_name);
+    }
     send_ctrl(&mut ws, &ServerControlMsg::Registered).await?;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerControlMsg>();
@@ -492,6 +542,12 @@ async fn handle_relay_host_msg(
             }
             true
         }
+        HostControlMsg::RenameHost { host_name } => {
+            if let Ok(mut guard) = state.events.lock() {
+                guard.renamed_host_names.push(host_name);
+            }
+            true
+        }
         HostControlMsg::Register { .. } => true,
     }
 }
@@ -563,6 +619,7 @@ async fn login_ipc(
             relay_url: relay.url.clone(),
             relay_fp: Some(relay.spki_fp),
             access_token: Some(SecretString::new(token.to_owned())),
+            host_name: None,
         },
         Duration::from_secs(5),
     )
@@ -716,7 +773,8 @@ async fn host_login_tofu_prompt_and_non_interactive_refusal() -> TestResult {
         "missing TOFU confirm prompt",
     )?;
     ensure(
-        out_text.contains(&format!("Connected to {} (fingerprint saved)", relay.url)),
+        out_text.contains(&format!("Connected to {} as '", relay.url))
+            && out_text.contains("(fingerprint saved)"),
         "missing connected output",
     )?;
     ensure(
@@ -831,6 +889,7 @@ async fn run_cli_login(
     let args = HostLoginArgs {
         relay_url: relay_url.to_string(),
         access_token: token.map(|val| SecretString::new(val.to_owned())),
+        name: None,
         json,
     };
     run_host_login_with_io(cli_cfg, args, login_io).await?;
@@ -1192,8 +1251,13 @@ async fn verify_multi_relay_status_output(
     let mut text_buf = Vec::new();
     run_host_status_to(cli_cfg, HostStatusArgs { json: false }, &mut text_buf).await?;
     let text = String::from_utf8(text_buf)?;
+    ensure(text.contains("HOST: "), "missing HOST header")?;
     ensure(text.contains("RELAYS"), "missing RELAYS table")?;
     ensure(text.contains("CLIENTS"), "missing CLIENTS table")?;
+    ensure(
+        text.contains(&format!("Log file: {}", cli_cfg.log_path.display())),
+        "missing Log file footer",
+    )?;
     ensure(
         text.contains(&relay_a.spki_fp.abbreviated()),
         "missing relay A pin",
@@ -1438,4 +1502,563 @@ async fn failed_pair_commit_rolls_back_client_and_notifies_controller() -> TestR
     daemon.shutdown().await;
     relay.stop().await;
     Ok(())
+}
+
+async fn run_cli_login_named(
+    cli_cfg: &HostCliConfig,
+    relay_url: &str,
+    token: Option<&str>,
+    name: Option<&str>,
+    json: bool,
+) -> Result<(String, String), HostError> {
+    let mut input = Cursor::new(b"y\n".to_vec());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let login_io = HostLoginIo {
+        is_tty: true,
+        prompt_in: &mut input,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        prompt_password: || {
+            Err(HostError::MissingToken(
+                "unexpected password prompt".to_owned(),
+            ))
+        },
+    };
+    let args = HostLoginArgs {
+        relay_url: relay_url.to_owned(),
+        access_token: token.map(|val| SecretString::new(val.to_owned())),
+        name: name.map(str::to_owned),
+        json,
+    };
+    run_host_login_with_io(cli_cfg, args, login_io).await?;
+    Ok((
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+async fn pair_and_read_host_name(
+    relay: &TestRelay,
+    pairing: &herdr_relay_core::types::PairingPayload,
+    client_name: &str,
+) -> TestResult<(PairedClient, String)> {
+    let client_id = ClientId::generate()?;
+    let (csk, _cpk) = generate_noise_keypair()?;
+    let code_hash = sha256_hex(pairing.code.expose().as_bytes());
+    let mut ws = relay
+        .open_host_stream(StreamKind::Pair, client_id.clone(), Some(code_hash))
+        .await?;
+
+    let msg1 = PairMsg1 {
+        client_id: client_id.clone(),
+        client_name: client_name.to_owned(),
+    };
+    let (initiator, msg1_bytes) = PairInitiator::start(&csk, &pairing.hpk, &pairing.psk, &msg1)?;
+    ws.send(Message::Binary(Bytes::from(msg1_bytes))).await?;
+
+    let msg2_bytes = recv_bin_test(&mut ws).await?;
+    let (mut noise, msg2) = initiator.finish(&msg2_bytes)?;
+    send_subframe(&mut ws, &mut noise, &SubFrame::PairAck).await?;
+
+    wait_until("pair_commit_named", || {
+        Ok(relay
+            .snapshot_events()?
+            .pair_commits
+            .contains(&client_id)
+            .then_some(()))
+    })
+    .await?;
+    Ok((
+        PairedClient {
+            client_id,
+            csk,
+            hpk: pairing.hpk,
+        },
+        msg2.host_name,
+    ))
+}
+
+#[tokio::test]
+async fn host_log_records_lifecycle_events_and_zero_secrets() -> TestResult {
+    let sandbox = TestSandbox::new("logsec")?;
+    let secret_token = "super-secret-relay-token-999";
+    let relay = TestRelay::start(secret_token).await?;
+    let daemon = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    let cli_cfg = sandbox.cli_config();
+
+    let (pairing_string, pairing) = login_ipc_raw(&sandbox, &relay, secret_token).await?;
+    let client = pair_client_over_relay(&relay, &pairing, "log-client").await?;
+
+    let sensitive_stdin = b"TOP_SECRET_STDIN_PAYLOAD_42\n";
+    run_logged_shell_session(
+        &relay,
+        &client,
+        "echo SENSITIVE_CMD_MARKER; cat",
+        sensitive_stdin,
+    )
+    .await?;
+    trigger_unknown_relay_revoke_error(&sandbox).await?;
+    revoke_client_cli(&cli_cfg, &relay, &client.client_id).await?;
+
+    daemon.shutdown().await;
+    relay.stop().await;
+
+    check_mode(&sandbox.log_path(), 0o600)?;
+    let log_text = std::fs::read_to_string(sandbox.log_path())?;
+    let code_hash = sha256_hex(pairing.code.expose().as_bytes());
+    let code_hash_prefix = code_hash.get(..12).unwrap_or(&code_hash);
+    assert_expected_log_events(&log_text, code_hash_prefix, sensitive_stdin.len())?;
+    assert_no_secrets_in_log(
+        &log_text,
+        secret_token,
+        pairing_string.expose(),
+        &pairing,
+        "SENSITIVE_CMD_MARKER",
+        "TOP_SECRET_STDIN_PAYLOAD_42",
+    )
+}
+
+async fn login_ipc_raw(
+    sandbox: &TestSandbox,
+    relay: &TestRelay,
+    token: &str,
+) -> TestResult<(SecretString, herdr_relay_core::types::PairingPayload)> {
+    let resp = send_request(
+        &sandbox.socket_path(),
+        &HostDaemonRequest::Login {
+            relay_url: relay.url.clone(),
+            relay_fp: Some(relay.spki_fp),
+            access_token: Some(SecretString::new(token.to_owned())),
+            host_name: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    let HostDaemonResponse::LoginOk { pairing_string, .. } = resp else {
+        return Err(format!("expected LoginOk, got {resp:?}").into());
+    };
+    let pairing = decode_pairing(pairing_string.expose())?;
+    Ok((pairing_string, pairing))
+}
+
+async fn run_logged_shell_session(
+    relay: &TestRelay,
+    client: &PairedClient,
+    cmd: &str,
+    stdin_payload: &'static [u8],
+) -> TestResult {
+    let (mut ws, mut noise) = open_data_session(relay, client).await?;
+    send_subframe(
+        &mut ws,
+        &mut noise,
+        &SubFrame::Open {
+            cmd: cmd.to_owned(),
+        },
+    )
+    .await?;
+    send_subframe(
+        &mut ws,
+        &mut noise,
+        &SubFrame::Stdin(Bytes::from_static(stdin_payload)),
+    )
+    .await?;
+    send_subframe(&mut ws, &mut noise, &SubFrame::EofStdin).await?;
+    let (_out, _err, exit_code) = drain_session_output(&mut ws, &mut noise).await?;
+    ensure_eq(&exit_code, &0, "logged session exit code")
+}
+
+async fn trigger_unknown_relay_revoke_error(sandbox: &TestSandbox) -> TestResult {
+    let err_resp = send_request(
+        &sandbox.socket_path(),
+        &HostDaemonRequest::RevokeCodes {
+            relay_url: Some(RelayUrl::parse("wss://127.0.0.1:9")?),
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    ensure(
+        matches!(err_resp, HostDaemonResponse::Error { .. }),
+        "expected error response for unknown relay revoke_codes",
+    )
+}
+
+async fn revoke_client_cli(
+    cli_cfg: &HostCliConfig,
+    relay: &TestRelay,
+    client_id: &ClientId,
+) -> TestResult {
+    let mut revoke_out = Vec::new();
+    run_host_revoke_to(
+        cli_cfg,
+        HostRevokeArgs {
+            client_id: Some(client_id.to_string()),
+            relay_url: None,
+            codes: false,
+            all: false,
+        },
+        &mut revoke_out,
+    )
+    .await?;
+    relay.wait_for_revoked_client(client_id).await
+}
+
+fn assert_expected_log_events(
+    log_text: &str,
+    code_hash_prefix: &str,
+    stdin_len: usize,
+) -> TestResult {
+    let code_hash_field = format!("code_hash={code_hash_prefix}");
+    let bytes_in_field = format!("bytes_in={stdin_len}");
+    let required = [
+        "host.daemon event=started",
+        "host.daemon event=ipc_request op=login ok=true",
+        "host.daemon event=ipc_request op=revoke_codes ok=false",
+        "host.control event=connected",
+        "host.control event=code_issued",
+        code_hash_field.as_str(),
+        "host.control event=open_stream_received",
+        "host.pair event=pair_completed",
+        "client_name=log-client",
+        "host.session event=session_started",
+        "cmd_kind=shell",
+        "host.session event=session_closed",
+        "exit_code=0",
+        bytes_in_field.as_str(),
+        "bytes_out=",
+        "duration_ms=",
+        "reason=process_exited",
+        "host.control event=revoked scope=client",
+        "host.daemon event=shutdown_started",
+        "host.daemon event=shutdown_complete",
+    ];
+    for needle in required {
+        ensure(
+            log_text.contains(needle),
+            format!("host.log missing expected fragment '{needle}':\n{log_text}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_no_secrets_in_log(
+    log_text: &str,
+    access_token: &str,
+    pairing_string: &str,
+    pairing: &herdr_relay_core::types::PairingPayload,
+    cmd_marker: &str,
+    stdin_marker: &str,
+) -> TestResult {
+    let psk_b64 = b64url_encode(pairing.psk.as_bytes());
+    let psk_hex = encode_hex(pairing.psk.as_bytes());
+    let forbidden = [
+        ("access_token", access_token),
+        ("pairing_string", pairing_string),
+        ("code", pairing.code.expose()),
+        ("psk_b64", psk_b64.as_str()),
+        ("psk_hex", psk_hex.as_str()),
+        ("cmd_marker", cmd_marker),
+        ("stdin_marker", stdin_marker),
+    ];
+    for (label, secret) in forbidden {
+        ensure(
+            !log_text.contains(secret),
+            format!("host.log leaked forbidden secret '{label}'"),
+        )?;
+    }
+    Ok(())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _written = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn host_login_with_name_validates_persists_registers_and_displays_in_status() -> TestResult {
+    let sandbox = TestSandbox::new("logname")?;
+    let relay = TestRelay::start("tok-name").await?;
+    let daemon = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    let cli_cfg = sandbox.cli_config();
+
+    verify_invalid_login_names_rejected(&sandbox, &cli_cfg).await?;
+
+    let (text_out, _) = run_cli_login_named(
+        &cli_cfg,
+        relay.url.as_str(),
+        Some("tok-name"),
+        Some("devbox-1"),
+        false,
+    )
+    .await?;
+    ensure(
+        text_out.contains(&format!(
+            "Connected to {} as 'devbox-1' (fingerprint saved)",
+            relay.url
+        )),
+        format!("unexpected login text output: {text_out}"),
+    )?;
+
+    check_mode(&host_identity_path(&sandbox.config_dir()), 0o600)?;
+    let stored_id: HostIdentityFile = read_json(&host_identity_path(&sandbox.config_dir()))?;
+    ensure_eq(
+        &stored_id.host_name,
+        &Some("devbox-1".to_owned()),
+        "persisted host_name",
+    )?;
+    relay.wait_for_registered_host_name("devbox-1").await?;
+
+    let (json_out, _) = run_cli_login_named(&cli_cfg, relay.url.as_str(), None, None, true).await?;
+    let login_val: serde_json::Value = serde_json::from_str(&json_out)?;
+    ensure_eq(
+        &login_val
+            .get("host_name")
+            .and_then(serde_json::Value::as_str),
+        &Some("devbox-1"),
+        "login json host_name",
+    )?;
+    let pairing_str = login_val
+        .get("pairing_string")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing pairing_string")?;
+    let payload = decode_pairing(pairing_str)?;
+    ensure_eq(payload.host.as_str(), "devbox-1", "pairing payload host")?;
+
+    let (_client, pair_msg2_host) = pair_and_read_host_name(&relay, &payload, "ctrl").await?;
+    ensure_eq(pair_msg2_host.as_str(), "devbox-1", "PairMsg2 host_name")?;
+    verify_status_host_name_and_log(&cli_cfg, "devbox-1", true).await?;
+
+    daemon.shutdown().await;
+    relay.stop().await;
+    Ok(())
+}
+
+async fn verify_invalid_login_names_rejected(
+    sandbox: &TestSandbox,
+    cli_cfg: &HostCliConfig,
+) -> TestResult {
+    for bad_name in ["Invalid_Name", "t1", ""] {
+        let err = run_cli_login_named(cli_cfg, "wss://127.0.0.1:1", None, Some(bad_name), false)
+            .await
+            .err()
+            .ok_or("expected invalid host name rejection before TLS probe")?;
+        ensure_eq(
+            &err.error_code(),
+            &"invalid_input".to_owned(),
+            "invalid name error code",
+        )?;
+    }
+    ensure(
+        !relays_path(&sandbox.config_dir()).exists(),
+        "invalid name must fail before touching relays.json",
+    )
+}
+
+async fn verify_status_host_name_and_log(
+    cli_cfg: &HostCliConfig,
+    expected_name: &str,
+    expected_running: bool,
+) -> TestResult {
+    let mut text_buf = Vec::new();
+    run_host_status_to(cli_cfg, HostStatusArgs { json: false }, &mut text_buf).await?;
+    let text = String::from_utf8(text_buf)?;
+    ensure(
+        text.contains(&format!("HOST: {expected_name} (")),
+        format!("status text missing HOST line: {text}"),
+    )?;
+    ensure(
+        text.contains(&format!("Log file: {}", cli_cfg.log_path.display())),
+        format!("status text missing Log file footer: {text}"),
+    )?;
+
+    let mut json_buf = Vec::new();
+    run_host_status_to(cli_cfg, HostStatusArgs { json: true }, &mut json_buf).await?;
+    let val: serde_json::Value = serde_json::from_slice(&json_buf)?;
+    ensure_eq(
+        &val.get("host_name").and_then(serde_json::Value::as_str),
+        &Some(expected_name),
+        "status json host_name",
+    )?;
+    ensure_eq(
+        &val.get("daemon_running")
+            .and_then(serde_json::Value::as_bool),
+        &Some(expected_running),
+        "status json daemon_running",
+    )?;
+    let expected_log = cli_cfg.log_path.to_string_lossy().into_owned();
+    ensure_eq(
+        &val.get("log_file").and_then(serde_json::Value::as_str),
+        &Some(expected_log.as_str()),
+        "status json log_file",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_rename_online_syncs_connected_relays_and_offline_persists_for_restart() -> TestResult
+{
+    let sandbox = TestSandbox::new("rename")?;
+    let relay_a = TestRelay::start("tok-ra").await?;
+    let relay_b = TestRelay::start("tok-rb").await?;
+    let daemon1 = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    let cli_cfg = sandbox.cli_config();
+
+    let _ = run_cli_login_named(
+        &cli_cfg,
+        relay_a.url.as_str(),
+        Some("tok-ra"),
+        Some("initial-box"),
+        false,
+    )
+    .await?;
+    let _ =
+        run_cli_login_named(&cli_cfg, relay_b.url.as_str(), Some("tok-rb"), None, false).await?;
+
+    verify_invalid_rename_rejected(&cli_cfg).await?;
+    verify_online_rename_json(&sandbox, &cli_cfg, &relay_a, &relay_b).await?;
+    verify_online_rename_text(&cli_cfg, &relay_a).await?;
+    daemon1.shutdown().await;
+
+    verify_offline_rename(&sandbox, &cli_cfg).await?;
+
+    let daemon2 = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    relay_a.wait_for_registered_host_name("edge-node").await?;
+    relay_b.wait_for_registered_host_name("edge-node").await?;
+
+    daemon2.shutdown().await;
+    relay_a.stop().await;
+    relay_b.stop().await;
+    Ok(())
+}
+
+async fn verify_invalid_rename_rejected(cli_cfg: &HostCliConfig) -> TestResult {
+    let mut err_buf = Vec::new();
+    let bad_err = run_host_rename_to(
+        cli_cfg,
+        HostRenameArgs {
+            name: "BadName".to_owned(),
+            json: false,
+        },
+        &mut err_buf,
+    )
+    .await
+    .err()
+    .ok_or("expected invalid rename rejection")?;
+    ensure_eq(
+        &bad_err.error_code(),
+        &"invalid_input".to_owned(),
+        "invalid rename code",
+    )
+}
+
+async fn verify_online_rename_json(
+    sandbox: &TestSandbox,
+    cli_cfg: &HostCliConfig,
+    relay_a: &TestRelay,
+    relay_b: &TestRelay,
+) -> TestResult {
+    let mut json_buf = Vec::new();
+    run_host_rename_to(
+        cli_cfg,
+        HostRenameArgs {
+            name: "prod-box".to_owned(),
+            json: true,
+        },
+        &mut json_buf,
+    )
+    .await?;
+    let val: serde_json::Value = serde_json::from_slice(&json_buf)?;
+    ensure_eq(
+        &val.get("host_name").and_then(serde_json::Value::as_str),
+        &Some("prod-box"),
+        "rename json host_name",
+    )?;
+    ensure_eq(
+        &val.get("previous_name").and_then(serde_json::Value::as_str),
+        &Some("initial-box"),
+        "rename json previous_name",
+    )?;
+    ensure_eq(
+        &val.get("synced_relays").and_then(serde_json::Value::as_u64),
+        &Some(2),
+        "rename json synced_relays",
+    )?;
+    ensure_eq(
+        &val.get("online").and_then(serde_json::Value::as_bool),
+        &Some(true),
+        "rename json online",
+    )?;
+
+    relay_a.wait_for_renamed_host("prod-box").await?;
+    relay_b.wait_for_renamed_host("prod-box").await?;
+    check_mode(&host_identity_path(&sandbox.config_dir()), 0o600)?;
+
+    let pairing = login_ipc(sandbox, relay_a, "tok-ra").await?;
+    ensure_eq(
+        pairing.host.as_str(),
+        "prod-box",
+        "post-rename pairing host",
+    )?;
+    let (_client, msg2_host) = pair_and_read_host_name(relay_a, &pairing, "ctrl-2").await?;
+    ensure_eq(
+        msg2_host.as_str(),
+        "prod-box",
+        "post-rename PairMsg2 host_name",
+    )?;
+
+    let log_text = std::fs::read_to_string(sandbox.log_path())?;
+    ensure(
+        log_text.contains("host.control event=host_renamed host_name=prod-box synced_relays=2"),
+        format!("host.log missing host_renamed event:\n{log_text}"),
+    )
+}
+
+async fn verify_online_rename_text(cli_cfg: &HostCliConfig, relay_a: &TestRelay) -> TestResult {
+    let mut text_buf = Vec::new();
+    run_host_rename_to(
+        cli_cfg,
+        HostRenameArgs {
+            name: "stage-box".to_owned(),
+            json: false,
+        },
+        &mut text_buf,
+    )
+    .await?;
+    let text = String::from_utf8(text_buf)?;
+    ensure(
+        text.contains("hc machine rename prod-box stage-box"),
+        format!("online rename text missing hc hint: {text}"),
+    )?;
+    relay_a.wait_for_renamed_host("stage-box").await
+}
+
+async fn verify_offline_rename(sandbox: &TestSandbox, cli_cfg: &HostCliConfig) -> TestResult {
+    let mut offline_buf = Vec::new();
+    run_host_rename_to(
+        cli_cfg,
+        HostRenameArgs {
+            name: "edge-node".to_owned(),
+            json: false,
+        },
+        &mut offline_buf,
+    )
+    .await?;
+    let offline_text = String::from_utf8(offline_buf)?;
+    ensure(
+        offline_text.contains("renamed offline")
+            && offline_text.contains("hc machine rename stage-box edge-node"),
+        format!("unexpected offline rename text: {offline_text}"),
+    )?;
+    check_mode(&host_identity_path(&sandbox.config_dir()), 0o600)?;
+    let stored_offline: HostIdentityFile = read_json(&host_identity_path(&sandbox.config_dir()))?;
+    ensure_eq(
+        &stored_offline.host_name,
+        &Some("edge-node".to_owned()),
+        "offline persisted host_name",
+    )?;
+    verify_status_host_name_and_log(cli_cfg, "edge-node", false).await
 }

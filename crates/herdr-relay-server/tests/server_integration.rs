@@ -10,12 +10,15 @@ use herdr_relay_core::crypto::{
     b64url_decode_32, b64url_encode, derive_host_id, generate_ed25519_keypair, sign_host_challenge,
 };
 use herdr_relay_core::error::ErrorCode;
+use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::protocol::{
     ClientStreamMsg, ClientStreamServerMsg, HostControlMsg, HostStreamMsg, HostStreamServerMsg,
     PATH_CLIENT_STREAM, PATH_HOST_CONTROL, PATH_PAIR, PairClientMsg, PairServerMsg,
     ServerControlMsg, StreamKind, host_stream_path,
 };
-use herdr_relay_core::storage::{relay_access_token_path, relay_state_path, relay_tls_dir};
+use herdr_relay_core::storage::{
+    relay_access_token_path, relay_log_path, relay_state_path, relay_tls_dir,
+};
 use herdr_relay_core::tls::{build_client_tls_config, generate_self_signed_cert, probe_relay_tls};
 use herdr_relay_core::types::{
     ClientId, HostId, KeyBytes32, SecretBytes32, SecretString, SpkiFingerprint, StreamId,
@@ -73,6 +76,12 @@ fn test_config(state_dir: &Path, tls_mode: RelayTlsMode) -> RelayConfig {
         max_pending_codes_per_host: DEFAULT_MAX_PENDING_CODES_PER_HOST,
         rate_limits: test_rate_limits(),
         cert_renew_before_secs: DEFAULT_CERT_RENEW_BEFORE_SECS,
+        log: LogConfig {
+            path: relay_log_path(state_dir),
+            max_bytes: 1024 * 1024,
+            max_files: 3,
+            mirror_stderr: false,
+        },
     }
 }
 
@@ -118,6 +127,7 @@ async fn register_host(relay: &RunningRelay, identity: &TestHostIdentity) -> Tes
         host_id: identity.host_id.clone(),
         host_auth_pk: identity.verifying_key,
         sig: b64url_encode(&sig),
+        host_name: None,
     };
     send_json(&mut ws, &register).await?;
     let resp: ServerControlMsg = recv_json(&mut ws, TEST_TIMEOUT).await?;
@@ -336,9 +346,15 @@ fn verify_auto_tls_banner_and_perms(
         !banner.contains(relay.access_token().expose()),
         "banner must never contain plaintext access token",
     )?;
+    let log_pos = banner
+        .find("Log file: ")
+        .ok_or_else(|| test_err("banner missing Log file line"))?;
+    let listen_pos = banner
+        .find("Listening on wss://")
+        .ok_or_else(|| test_err("banner missing wss listener"))?;
     ensure(
-        banner.contains("Listening on wss://"),
-        "banner missing wss listener",
+        log_pos < listen_pos,
+        "banner Log file line must appear before Listening on line",
     )?;
     #[cfg(unix)]
     {
@@ -550,6 +566,7 @@ async fn attempt_bad_register(
             host_id: host.host_id.clone(),
             host_auth_pk: host.verifying_key,
             sig: b64url_encode(&sig),
+            host_name: None,
         },
     )
     .await?;

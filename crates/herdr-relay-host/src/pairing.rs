@@ -1,16 +1,18 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use herdr_relay_core::crypto::{NoiseSession, PairMsg1, PairMsg2, PairResponder};
 use herdr_relay_core::error::CoreError;
+use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::{HostControlMsg, SubFrame};
-use herdr_relay_core::storage::{AuthorizedClient, HostIdentityFile, now_unix};
+use herdr_relay_core::storage::{AuthorizedClient, now_unix};
 use herdr_relay_core::types::{ClientId, KeyBytes32, SecretBytes32, SecretString, StreamId};
 use herdr_relay_core::ws::{WsStream, recv_binary, send_binary};
 
 use crate::config::HostDaemonConfig;
 use crate::error::HostError;
-use crate::pool::{PendingCode, RelayHandle, RelayStore, connect_host_stream};
+use crate::pool::{HostIdentityStore, PendingCode, RelayHandle, RelayStore, connect_host_stream};
 
 const MAX_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -18,7 +20,8 @@ const MAX_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct PairStreamArgs {
     pub(crate) relay_handle: Arc<RelayHandle>,
     pub(crate) store: Arc<RelayStore>,
-    pub(crate) identity: Arc<HostIdentityFile>,
+    pub(crate) identity: Arc<HostIdentityStore>,
+    pub(crate) logger: Logger,
     pub(crate) config: HostDaemonConfig,
     pub(crate) host_name: String,
     pub(crate) stream_id: StreamId,
@@ -30,29 +33,29 @@ pub(crate) struct PairStreamArgs {
 pub(crate) async fn handle_pair_stream(args: PairStreamArgs) {
     let Some(pending) = consume_valid_pending_code(&args.relay_handle, args.code_hash.as_deref())
     else {
-        args.relay_handle
-            .send_control_nowait(HostControlMsg::RevokeClient {
-                client_id: args.client_id,
-            });
+        log_pair_rejected(&args, &"invalid_or_expired_code");
+        revoke_unpaired_client(&args);
         return;
     };
 
     let outcome = execute_pair_exchange(&args, &pending.psk).await;
     drop(pending);
 
-    let Ok((mut ws, mut noise, remote_pk, msg1)) = outcome else {
-        args.relay_handle
-            .send_control_nowait(HostControlMsg::RevokeClient {
-                client_id: args.client_id,
-            });
-        return;
+    let (mut ws, mut noise, remote_pk, msg1) = match outcome {
+        Ok(parts) => parts,
+        Err(err) => {
+            log_pair_rejected(&args, &err);
+            revoke_unpaired_client(&args);
+            return;
+        }
     };
 
     let close_timeout = args.config.heartbeat.pong_timeout.min(MAX_CLOSE_TIMEOUT);
+    let client_name = msg1.client_name;
     let now = now_unix();
     let authorized = AuthorizedClient {
         client_id: args.client_id.clone(),
-        client_name: msg1.client_name,
+        client_name: client_name.clone(),
         cpk: remote_pk,
         paired_at: now,
         last_seen: Some(now),
@@ -62,14 +65,23 @@ pub(crate) async fn handle_pair_stream(args: PairStreamArgs) {
         .insert_client(args.relay_handle.relay_url(), authorized)
         .unwrap_or(false);
     if !stored {
-        args.relay_handle
-            .send_control_nowait(HostControlMsg::RevokeClient {
-                client_id: args.client_id,
-            });
+        log_pair_rejected(&args, &"relay_not_found");
+        revoke_unpaired_client(&args);
         close_pair_ws(&mut ws, close_timeout).await;
         return;
     }
 
+    commit_paired_client(&args, &client_name, &mut ws, &mut noise, close_timeout).await;
+    close_pair_ws(&mut ws, close_timeout).await;
+}
+
+async fn commit_paired_client(
+    args: &PairStreamArgs,
+    client_name: &str,
+    ws: &mut WsStream,
+    noise: &mut NoiseSession,
+    close_timeout: Duration,
+) {
     if let Err(err) = args
         .relay_handle
         .request_pair_commit(args.client_id.clone(), args.config.pair_commit_timeout)
@@ -79,9 +91,40 @@ pub(crate) async fn handle_pair_stream(args: PairStreamArgs) {
             args.store
                 .remove_client_from_relay(args.relay_handle.relay_url(), &args.client_id),
         );
-        send_pair_error(&mut ws, &mut noise, &err, close_timeout).await;
+        log_pair_rejected(args, &err);
+        send_pair_error(ws, noise, &err, close_timeout).await;
+        return;
     }
-    close_pair_ws(&mut ws, close_timeout).await;
+    args.logger.info(
+        "host.pair",
+        "pair_completed",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("client_name", &client_name),
+            ("stream_id", &args.stream_id),
+        ],
+    );
+}
+
+fn revoke_unpaired_client(args: &PairStreamArgs) {
+    args.relay_handle
+        .send_control_nowait(HostControlMsg::RevokeClient {
+            client_id: args.client_id.clone(),
+        });
+}
+
+fn log_pair_rejected(args: &PairStreamArgs, reason: &dyn fmt::Display) {
+    args.logger.warn(
+        "host.pair",
+        "pair_rejected",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+            ("reason", reason),
+        ],
+    );
 }
 
 fn consume_valid_pending_code(
@@ -102,6 +145,7 @@ async fn execute_pair_exchange(
     psk: &SecretBytes32,
 ) -> Result<(WsStream, NoiseSession, KeyBytes32, PairMsg1), HostError> {
     let close_timeout = args.config.heartbeat.pong_timeout.min(MAX_CLOSE_TIMEOUT);
+    let host_noise_sk = args.identity.host_noise_sk()?;
     let fp = args.relay_handle.relay_fp();
     let mut ws = connect_host_stream(
         args.relay_handle.relay_url(),
@@ -115,7 +159,7 @@ async fn execute_pair_exchange(
 
     let handshake_fut = run_pair_noise(
         &mut ws,
-        &args.identity.host_noise_sk,
+        &host_noise_sk,
         psk,
         &args.client_id,
         &args.host_name,

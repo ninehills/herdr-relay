@@ -1967,6 +1967,494 @@ chmod +x /tmp/hcr-e2e/pty_run.py
 
 ---
 
+## E2E-12：日志滚动、持久化服务、`host login --name`、`host rename` 与客户端 `hc machine rename`
+
+**目标**：在独立沙箱 `/tmp/hcr-e2e12` 中（使用真实编译产物 `target/debug/herdr-relay` 与隔离的真实 `hc 0.1.23`，零触碰用户 `~/.config`、`~/.local/state` 及 `~/Library/LaunchAgents/dev.herdr.relay.plist`）端到端验证：
+1. **三端结构化日志、权限与零密钥脱敏**：`relay.log`、`host.log`、`connect.log` 权限 `0600`（`logs/` `0700`）、`serve` 启动 Banner / `host status` / `connect status` 展示精确 `Log file:` 路径、完整生命周期与字节/耗时统计事件、零密钥泄露，以及 `connect dial` 零日志污染 `stdout`/`stderr`。
+2. **`host login --name`、`host rename` 与客户端 `hc machine rename`**：首次 `--name devbox-a` 写入 `host.json` 与 Relay `state.json` 并作为 Controller 默认机器名；`host rename prodbox-b --json` 同步更新 `host.json`、Relay `state.json`、`relay.log`（`event=host_renamed`）与新 Controller `C2` 默认名称；旧 Controller `C1` 执行真实 `hc machine rename devbox-a prodbox-b` 后 `connect status` 维持 `connected`（非 `detached`）、`hc exec --on prodbox-b` 正常、`connect rm prodbox-b` 彻底删除对应 `bindings/<id>.json`。
+3. **持久化中继服务与隔离环境变量**：`relay --help`、`relay enable --help`、`relay status --json`（未安装时 `installed: false`）、`HERDR_RELAY_STATE_DIR` + `HERDR_RELAY_LOG_NO_STDERR=1` 静默 stderr 验证，以及真实 macOS `launchd` 集成测试 `macos_relay_service_enable_status_disable`。
+4. **全量清理**：彻底停止 `/tmp/hcr-e2e12` 内全部进程并删除沙箱，零残留。
+
+### 执行步骤
+
+1. **初始化独立沙箱 `/tmp/hcr-e2e12`、PTY 驱动与隔离 `hc` 实例**：
+   ```bash
+   rm -rf /tmp/hcr-e2e12
+   mkdir -p /tmp/hcr-e2e12/{r12,r12s,svc_home,pids} \
+            /tmp/hcr-e2e12/{h,c1,c2}/{c,s,r}
+
+   cat <<'EOF' > /tmp/hcr-e2e12/env12.sh
+   export REPO="/Users/cynic/src/ninehills/herdr-relay"
+   export BIN="$REPO/target/debug/herdr-relay"
+   export R12="/tmp/hcr-e2e12"
+   export BASE_PATH="/Users/cynic/.local/bin:$PATH"
+   export SSH_CONN="127.0.0.1 1 127.0.0.1 2"
+   export PY3="${PY3:-$(conda run -n dev which python3 2>/dev/null || echo /Users/cynic/miniforge3/envs/dev/bin/python3)}"
+
+   run_h12() {
+     env -u HERDR_RELAY_TOKEN -u HERDR_RELAY_STATE_DIR -u HERDR_RELAY_LOG_NO_STDERR \
+       HOME="$R12/h" XDG_CONFIG_HOME="$R12/h/c" XDG_STATE_HOME="$R12/h/s" \
+       XDG_RUNTIME_DIR="$R12/h/r" HC_SESSION="e12h" \
+       SSH_CONNECTION="$SSH_CONN" PATH="$BASE_PATH" "$@"
+   }
+
+   run_c12a() {
+     env -u HERDR_RELAY_TOKEN -u HERDR_RELAY_STATE_DIR -u HERDR_RELAY_LOG_NO_STDERR \
+       HOME="$R12/c1" XDG_CONFIG_HOME="$R12/c1/c" XDG_STATE_HOME="$R12/c1/s" \
+       XDG_RUNTIME_DIR="$R12/c1/r" HC_SESSION="e12a" \
+       SSH_CONNECTION="$SSH_CONN" PATH="$BASE_PATH" "$@"
+   }
+
+   run_c12b() {
+     env -u HERDR_RELAY_TOKEN -u HERDR_RELAY_STATE_DIR -u HERDR_RELAY_LOG_NO_STDERR \
+       HOME="$R12/c2" XDG_CONFIG_HOME="$R12/c2/c" XDG_STATE_HOME="$R12/c2/s" \
+       XDG_RUNTIME_DIR="$R12/c2/r" HC_SESSION="e12b" \
+       SSH_CONNECTION="$SSH_CONN" PATH="$BASE_PATH" "$@"
+   }
+
+   wait_log12() {
+     local logfile="$1" pattern="$2" timeout_s="${3:-10}"
+     "$PY3" - "$logfile" "$pattern" "$timeout_s" <<'PY'
+   import pathlib, sys, time
+   log, pat, timeout = pathlib.Path(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+   deadline = time.monotonic() + timeout
+   while time.monotonic() < deadline:
+       if log.exists() and pat in log.read_text(errors="replace"):
+           sys.exit(0)
+       time.sleep(0.1)
+   sys.stderr.write(f"timeout waiting for {pat!r} in {log}\n")
+   sys.exit(1)
+   PY
+   }
+   EOF
+   source /tmp/hcr-e2e12/env12.sh
+
+   cat <<'PY' > "$R12/pty_seq12.py"
+   #!/usr/bin/env python3
+   """Run command in a controlling PTY and reply sequentially to trigger prompts."""
+   import fcntl, json, os, pty, select, signal, subprocess, sys, termios, time
+
+   def main():
+       sep = sys.argv.index("--")
+       timeout_s = float(sys.argv[1])
+       steps = [(t.encode(), s.encode()) for t, s in json.loads(sys.argv[2])]
+       cmd = sys.argv[sep + 1:]
+
+       mfd, sfd = pty.openpty()
+       def setup_ctty():
+           os.setsid()
+           fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+
+       proc = subprocess.Popen(
+           cmd, stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True, preexec_fn=setup_ctty
+       )
+       os.close(sfd)
+
+       buf = bytearray()
+       step_idx = 0
+       deadline = time.monotonic() + timeout_s
+       try:
+           while time.monotonic() < deadline:
+               r, _, _ = select.select([mfd], [], [], 0.05)
+               if mfd in r:
+                   try:
+                       chunk = os.read(mfd, 4096)
+                   except OSError:
+                       chunk = b""
+                   if not chunk:
+                       break
+                   buf.extend(chunk)
+                   while step_idx < len(steps):
+                       trig, reply = steps[step_idx]
+                       if not trig or trig in buf:
+                           os.write(mfd, reply)
+                           step_idx += 1
+                           time.sleep(0.05)
+                       else:
+                           break
+               if proc.poll() is not None:
+                   while True:
+                       r2, _, _ = select.select([mfd], [], [], 0.05)
+                       if mfd not in r2:
+                           break
+                       try:
+                           chunk = os.read(mfd, 4096)
+                       except OSError:
+                           break
+                       if not chunk:
+                           break
+                       buf.extend(chunk)
+                   break
+           else:
+               proc.send_signal(signal.SIGTERM)
+               try:
+                   proc.wait(timeout=2)
+               except subprocess.TimeoutExpired:
+                   proc.kill()
+                   proc.wait()
+       finally:
+           os.close(mfd)
+
+       rc = proc.wait()
+       print(json.dumps({"rc": rc, "steps_sent": step_idx, "output": buf.decode("utf-8", errors="replace")}))
+
+   if __name__ == "__main__":
+       main()
+   PY
+   chmod +x "$R12/pty_seq12.py"
+
+   run_h12  hc server start
+   run_c12a hc server start
+   run_c12b hc server start
+   ```
+
+2. **前台 `serve` 日志与 Banner、`host login --name devbox-a`、默认名 `connect add` 与 `connect dial` 零 stdio 污染**：
+   ```bash
+   # 启动前台 Relay R12，分别捕获 stdout（Banner）与 stderr（前台镜像日志）
+   env -u HERDR_RELAY_TOKEN -u HERDR_RELAY_STATE_DIR -u HERDR_RELAY_LOG_NO_STDERR \
+     XDG_STATE_HOME="$R12/r12" \
+     "$BIN" serve --listen 127.0.0.1:18812 > "$R12/r12.out" 2> "$R12/r12.err" &
+   echo $! > "$R12/pids/r12.pid"
+   wait_log12 "$R12/r12.out" "Listening on wss://127.0.0.1:18812" 10
+
+   RELAY_LOG="$R12/r12/herdr-relay/logs/relay.log"
+   HOST_LOG="$R12/h/s/herdr-relay/logs/host.log"
+   C1_LOG="$R12/c1/s/herdr-relay/logs/connect.log"
+   C2_LOG="$R12/c2/s/herdr-relay/logs/connect.log"
+
+   # 核对 serve 启动 Banner 展示精确 Log file 路径，且前台 stderr 与 relay.log 均记录 event=started
+   grep -Fq "Log file: $RELAY_LOG" "$R12/r12.out"
+   wait_log12 "$R12/r12.err" "event=started" 5
+   wait_log12 "$RELAY_LOG" "event=started" 5
+   R12_TOK="$(tr -d '\r\n' < "$R12/r12/herdr-relay/access_token")"
+
+   # Host 首次登录携带 --name devbox-a
+   LOGIN_A="$(run_h12 "$R12/pty_seq12.py" 15 '[["[y/N]","y\n"]]' -- \
+     "$BIN" host login wss://127.0.0.1:18812 --token "$R12_TOK" --name devbox-a --json)"
+   "$PY3" - "$LOGIN_A" "$R12/h/c/herdr-relay/host.json" "$R12/r12/herdr-relay/state.json" "$R12/pair_a.json" <<'PY'
+   import json, pathlib, sys
+   ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+   def b62_decode(s):
+       n = 0
+       for ch in s:
+           n = n * 62 + ALPHABET.index(ch)
+       return n.to_bytes(max((n.bit_length() + 7) // 8, 1), "big")
+
+   res = json.loads(sys.argv[1])
+   assert res["rc"] == 0, f"host login --name failed: {res}"
+   out = res["output"]
+   login_obj = json.loads(out[out.index("{"):])
+   assert login_obj["host_name"] == "devbox-a", login_obj
+
+   payload = json.loads(b62_decode(login_obj["pairing_string"]).decode("utf-8"))
+   assert payload["host"] == "devbox-a", f"pairing payload host mismatch: {payload}"
+
+   host_json = json.loads(pathlib.Path(sys.argv[2]).read_text())
+   assert host_json["host_name"] == "devbox-a", host_json
+
+   state_json = json.loads(pathlib.Path(sys.argv[3]).read_text())
+   hid = login_obj["host_id"]
+   assert state_json["hosts"][hid]["host_name"] == "devbox-a", state_json
+
+   pathlib.Path(sys.argv[4]).write_text(json.dumps({
+       "pairing_string": login_obj["pairing_string"],
+       "host_id": hid,
+       "code": payload["code"],
+       "psk": payload["psk"],
+   }))
+   PY
+
+   PAIR_A="$("$PY3" -c 'import json; print(json.load(open("/tmp/hcr-e2e12/pair_a.json"))["pairing_string"])')"
+   HOST_ID="$("$PY3" -c 'import json; print(json.load(open("/tmp/hcr-e2e12/pair_a.json"))["host_id"])')"
+
+   # 核对 host status（文本与 JSON）展示 devbox-a 与精确 Log file 路径
+   HOST_ST_TXT="$(run_h12 "$BIN" host status)"
+   echo "$HOST_ST_TXT" | grep -Fq "HOST: devbox-a ("
+   echo "$HOST_ST_TXT" | grep -Fq "Log file: $HOST_LOG"
+   run_h12 "$BIN" host status --json | "$PY3" -c "import json,sys; d=json.load(sys.stdin); assert d['host_name']=='devbox-a' and d['log_file']=='$HOST_LOG', d"
+
+   # Controller C1 执行 connect add 省略 --name，验证默认注册为 devbox-a
+   ADD_C1_TXT="$(run_c12a "$BIN" connect add "$PAIR_A")"
+   echo "$ADD_C1_TXT" | grep -Fq "Added machine 'devbox-a' (host 'devbox-a')"
+   run_c12a hc exec --on devbox-a -- echo e12-devbox-a-ok | grep -qx "e12-devbox-a-ok"
+
+   # 核对 connect status（文本与 JSON）展示 devbox-a 与精确 Log file 路径，并保存 C1 密钥快照供后续脱敏检查
+   C1_ST_TXT="$(run_c12a "$BIN" connect status)"
+   echo "$C1_ST_TXT" | grep -Fq "devbox-a"
+   echo "$C1_ST_TXT" | grep -Fq "Log file: $C1_LOG"
+   C1_ST_JSON="$(run_c12a "$BIN" connect status --json)"
+   C1_BID="$("$PY3" - "$C1_ST_JSON" "$C1_LOG" "$R12/c1/c/herdr-relay/bindings" "$R12/c1_secrets.json" <<'PY'
+   import json, pathlib, sys
+   st = json.loads(sys.argv[1])
+   assert st["log_file"] == sys.argv[2], st
+   m = st["machines"][0]
+   assert m["name"] == "devbox-a" and m["state"] == "connected", m
+   bid = m["binding_id"]
+   bf = json.loads((pathlib.Path(sys.argv[3]) / f"{bid}.json").read_text())
+   pathlib.Path(sys.argv[4]).write_text(json.dumps({"reconnect_token": bf["reconnect_token"], "csk": bf["csk"]}))
+   print(bid)
+   PY
+   )"
+
+   # 验证 connect dial 对 stdout/stderr 零日志污染
+   run_c12a "$BIN" connect dial "$C1_BID" "echo E12_DIAL_PURE" > "$R12/dial.out" 2> "$R12/dial.err"
+   "$PY3" - "$R12/dial.out" "$R12/dial.err" <<'PY'
+   import pathlib, sys
+   out = pathlib.Path(sys.argv[1]).read_bytes()
+   err = pathlib.Path(sys.argv[2]).read_bytes()
+   assert out == b"E12_DIAL_PURE\n", f"unexpected dial stdout: {out!r}"
+   assert err == b"", f"connect dial leaked logs to stderr: {err!r}"
+   PY
+   ```
+
+3. **`host rename prodbox-b`、新 Controller `C2` 默认名、旧 Controller `C1` `hc machine rename` 与 `host revoke`**：
+   ```bash
+   # 在 Host 上执行 host rename prodbox-b --json
+   REN_JSON="$(run_h12 "$BIN" host rename prodbox-b --json)"
+   "$PY3" - "$REN_JSON" "$R12/h/c/herdr-relay/host.json" "$R12/r12/herdr-relay/state.json" "$HOST_ID" <<'PY'
+   import json, pathlib, sys, time
+   r = json.loads(sys.argv[1])
+   assert r["host_name"] == "prodbox-b" and r["previous_name"] == "devbox-a", r
+   assert r["synced_relays"] == 1 and r["online"] is True, r
+
+   hj = json.loads(pathlib.Path(sys.argv[2]).read_text())
+   assert hj["host_name"] == "prodbox-b", hj
+
+   state_path = pathlib.Path(sys.argv[3])
+   hid = sys.argv[4]
+   deadline = time.monotonic() + 5
+   while time.monotonic() < deadline:
+       sj = json.loads(state_path.read_text())
+       if sj["hosts"][hid].get("host_name") == "prodbox-b":
+           break
+       time.sleep(0.1)
+   else:
+       raise AssertionError(f"Relay state.json did not update host_name: {sj}")
+   PY
+
+   wait_log12 "$RELAY_LOG" "event=host_renamed" 5
+   run_h12 "$BIN" host status | grep -Fq "HOST: prodbox-b ("
+
+   # 签发新配对串给新 Controller C2（省略 --name），验证自动获得 prodbox-b
+   LOGIN_B="$(run_h12 "$BIN" host login wss://127.0.0.1:18812 --json)"
+   "$PY3" - "$LOGIN_B" "$R12/pair_b.json" <<'PY'
+   import json, pathlib, sys
+   ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+   def b62_decode(s):
+       n = 0
+       for ch in s:
+           n = n * 62 + ALPHABET.index(ch)
+       return n.to_bytes(max((n.bit_length() + 7) // 8, 1), "big")
+   obj = json.loads(sys.argv[1])
+   assert obj["host_name"] == "prodbox-b", obj
+   payload = json.loads(b62_decode(obj["pairing_string"]).decode("utf-8"))
+   assert payload["host"] == "prodbox-b", payload
+   pathlib.Path(sys.argv[2]).write_text(json.dumps({
+       "pairing_string": obj["pairing_string"],
+       "code": payload["code"],
+       "psk": payload["psk"],
+   }))
+   PY
+   PAIR_B="$("$PY3" -c 'import json; print(json.load(open("/tmp/hcr-e2e12/pair_b.json"))["pairing_string"])')"
+
+   ADD_C2_TXT="$(run_c12b "$BIN" connect add "$PAIR_B")"
+   echo "$ADD_C2_TXT" | grep -Fq "Added machine 'prodbox-b' (host 'prodbox-b')"
+   run_c12b hc exec --on prodbox-b -- echo e12-c2-prodbox-ok | grep -qx "e12-c2-prodbox-ok"
+
+   C2_ST_JSON="$(run_c12b "$BIN" connect status --json)"
+   C2_CID="$("$PY3" - "$C2_ST_JSON" "$R12/c2/c/herdr-relay/bindings" "$R12/c2_secrets.json" <<'PY'
+   import json, pathlib, sys
+   m = json.loads(sys.argv[1])["machines"][0]
+   assert m["name"] == "prodbox-b" and m["state"] == "connected", m
+   bf = json.loads((pathlib.Path(sys.argv[2]) / f"{m['binding_id']}.json").read_text())
+   pathlib.Path(sys.argv[3]).write_text(json.dumps({"reconnect_token": bf["reconnect_token"], "csk": bf["csk"]}))
+   print(m["client_id"])
+   PY
+   )"
+
+   # 在已有 Controller C1 上执行真实 hc machine rename devbox-a prodbox-b
+   run_c12a hc machine rename devbox-a prodbox-b --json
+   run_c12a "$BIN" connect status --json | "$PY3" - "$C1_BID" <<'PY'
+   import json, sys
+   st = json.load(sys.stdin)
+   m = st["machines"][0]
+   assert m["name"] == "prodbox-b", f"renamed machine name not reflected: {m}"
+   assert m["state"] == "connected", f"renamed machine unexpectedly detached/broken: {m}"
+   assert m["binding_id"] == sys.argv[1], m
+   PY
+   run_c12a hc exec --on prodbox-b -- echo e12-c1-renamed-ok | grep -qx "e12-c1-renamed-ok"
+
+   # 在 C1 上按新名称 connect rm prodbox-b，验证底层 bindings/<id>.json 与 hc 记录同步清除
+   run_c12a "$BIN" connect rm prodbox-b
+   test -z "$(ls -A "$R12/c1/c/herdr-relay/bindings" 2>/dev/null)"
+   run_c12a hc machine ls --json | "$PY3" -c 'import json,sys; assert json.load(sys.stdin)["machines"] == []'
+
+   # 在 Host 上吊销 C2（产生 relay.log event=client_revoked）并清理 C2 本地绑定
+   run_h12 "$BIN" host revoke "$C2_CID"
+   wait_log12 "$RELAY_LOG" "event=client_revoked" 5
+   run_c12b "$BIN" connect rm prodbox-b
+   ```
+
+4. **校验三端日志目录/文件权限（`0700`/`0600`）、全量事件与零密钥脱敏**：
+   ```bash
+   for d in \
+     "$R12/r12/herdr-relay/logs" \
+     "$R12/h/s/herdr-relay/logs" \
+     "$R12/c1/s/herdr-relay/logs" \
+     "$R12/c2/s/herdr-relay/logs"; do
+     mode="$(stat -f '%Lp' "$d")"
+     test "$mode" = "700" || { echo "FAIL log dir $d mode=$mode"; exit 1; }
+   done
+
+   for f in "$RELAY_LOG" "$HOST_LOG" "$C1_LOG" "$C2_LOG"; do
+     mode="$(stat -f '%Lp' "$f")"
+     test "$mode" = "600" || { echo "FAIL log file $f mode=$mode"; exit 1; }
+   done
+
+   "$PY3" - "$R12" "$RELAY_LOG" "$HOST_LOG" "$C1_LOG" "$C2_LOG" "$R12/r12.err" <<'PY'
+   import json, pathlib, sys
+
+   r12 = pathlib.Path(sys.argv[1])
+   relay_txt = pathlib.Path(sys.argv[2]).read_text()
+   host_txt = pathlib.Path(sys.argv[3]).read_text()
+   c1_txt = pathlib.Path(sys.argv[4]).read_text()
+   c2_txt = pathlib.Path(sys.argv[5]).read_text()
+   r12_err = pathlib.Path(sys.argv[6]).read_text()
+
+   # 1) 校验 relay.log 关键事件与 bridge_closed 统计字段
+   for ev in [
+       "event=started",
+       "event=host_registered",
+       "event=code_issued",
+       "event=pair_ready",
+       "event=pair_committed",
+       "event=host_renamed",
+       "event=client_revoked",
+   ]:
+       assert ev in relay_txt, f"missing {ev} in relay.log"
+   bridge_lines = [ln for ln in relay_txt.splitlines() if "event=bridge_closed" in ln]
+   assert bridge_lines, "missing event=bridge_closed in relay.log"
+   assert any(
+       "bytes_c2h=" in ln and "bytes_h2c=" in ln and "duration_ms=" in ln
+       for ln in bridge_lines
+   ), f"bridge_closed missing stats fields: {bridge_lines}"
+
+   # 2) 校验 host.log 关键事件
+   for ev in [
+       "event=started",
+       "event=connected",
+       "event=pair_completed",
+       "event=session_started",
+       "event=session_closed",
+   ]:
+       assert ev in host_txt, f"missing {ev} in host.log"
+
+   # 3) 校验 connect.log 关键事件
+   for ev in ["event=pair_succeeded", "event=dial_connected", "event=dial_closed", "event=machine_removed"]:
+       assert ev in c1_txt, f"missing {ev} in c1 connect.log"
+
+   # 4) 校验所有日志与 stderr 零敏感密钥泄露
+   secrets = [
+       (r12 / "r12/herdr-relay/access_token").read_text().strip(),
+   ]
+   hj = json.loads((r12 / "h/c/herdr-relay/host.json").read_text())
+   secrets.extend([hj["host_auth_sk"], hj["host_noise_sk"]])
+   for p in ["pair_a.json", "pair_b.json"]:
+       d = json.loads((r12 / p).read_text())
+       secrets.extend([d["code"], d["psk"]])
+   for p in ["c1_secrets.json", "c2_secrets.json"]:
+       d = json.loads((r12 / p).read_text())
+       secrets.extend([d["reconnect_token"], d["csk"]])
+
+   assert len(secrets) == 11 and all(secrets), f"incomplete secret list: {len(secrets)}"
+   for name, body in [
+       ("relay.log", relay_txt),
+       ("host.log", host_txt),
+       ("c1/connect.log", c1_txt),
+       ("c2/connect.log", c2_txt),
+       ("r12.err", r12_err),
+   ]:
+       for sec in secrets:
+           assert sec not in body, f"SECRET LEAKED in {name}"
+   print("Three-tier logs, stats, and zero-secret redaction verified.")
+   PY
+   ```
+
+5. **持久化中继服务（`relay`）CLI、`HERDR_RELAY_STATE_DIR` / `HERDR_RELAY_LOG_NO_STDERR` 隔离与真实 macOS `launchd` 集成测试**：
+   ```bash
+   # 校验 relay 子命令帮助信息
+   RELAY_HELP="$("$BIN" relay --help)"
+   echo "$RELAY_HELP" | grep -qw "enable"
+   echo "$RELAY_HELP" | grep -qw "status"
+   echo "$RELAY_HELP" | grep -qw "disable"
+   ENABLE_HELP="$("$BIN" relay enable --help)"
+   for flag in "--listen" "--token" "--tls-cert" "--tls-key" "--no-tls"; do
+     echo "$ENABLE_HELP" | grep -Fq -- "$flag"
+   done
+
+   # 隔离 HOME 与 HERDR_RELAY_STATE_DIR 校验未安装时的 relay status --json（绝不触碰用户真实 ~/Library/LaunchAgents）
+   env HOME="$R12/svc_home" HERDR_RELAY_STATE_DIR="$R12/r12s" \
+     "$BIN" relay status --json | "$PY3" - "$R12/r12s" "$R12/svc_home" <<'PY'
+   import json, sys
+   st = json.load(sys.stdin)
+   assert st["installed"] is False, st
+   assert st["state_dir"] == sys.argv[1], st
+   assert st["log_file"] == f"{sys.argv[1]}/logs/relay.log", st
+   assert st["unit_path"].startswith(sys.argv[2]), st
+   PY
+
+   # 验证 HERDR_RELAY_STATE_DIR 与 HERDR_RELAY_LOG_NO_STDERR=1（服务模式静默 stderr，仅写 relay.log）
+   env -u HERDR_RELAY_TOKEN HERDR_RELAY_STATE_DIR="$R12/r12s" HERDR_RELAY_LOG_NO_STDERR=1 \
+     "$BIN" serve --listen 127.0.0.1:18813 > "$R12/r12s.out" 2> "$R12/r12s.err" &
+   R12S_PID=$!
+   echo "$R12S_PID" > "$R12/pids/r12s.pid"
+   wait_log12 "$R12/r12s.out" "Listening on wss://127.0.0.1:18813" 10
+   grep -Fq "Log file: $R12/r12s/logs/relay.log" "$R12/r12s.out"
+   wait_log12 "$R12/r12s/logs/relay.log" "event=started" 5
+   test ! -s "$R12/r12s.err"
+   kill -TERM "$R12S_PID" && wait "$R12S_PID" 2>/dev/null || true
+   rm -f "$R12/pids/r12s.pid"
+
+   # 运行真实 macOS launchd 持久化服务集成测试（独立标签 dev.herdr.relay.int.<pid> + 临时目录 + Drop 自动 bootout 清理）
+   cd "$REPO" && cargo test --test integration macos_relay_service_enable_status_disable -- --nocapture
+   ```
+
+6. **清理 `/tmp/hcr-e2e12` 及全部进程**：
+   ```bash
+   run_c12a hc server stop 2>/dev/null || true
+   run_c12b hc server stop 2>/dev/null || true
+   run_h12  hc server stop 2>/dev/null || true
+
+   for pf in "$R12"/pids/*.pid; do
+     [ -f "$pf" ] || continue
+     kill -TERM "$(cat "$pf")" 2>/dev/null || true
+   done
+   LSOF_PIDS="$(lsof -t +D /tmp/hcr-e2e12 2>/dev/null | sort -u || true)"
+   [ -n "$LSOF_PIDS" ] && kill -TERM $LSOF_PIDS 2>/dev/null || true
+   pkill -TERM -f "/tmp/hcr-e2e12" 2>/dev/null || true
+   sleep 1
+   LSOF_PIDS="$(lsof -t +D /tmp/hcr-e2e12 2>/dev/null | sort -u || true)"
+   [ -n "$LSOF_PIDS" ] && kill -KILL $LSOF_PIDS 2>/dev/null || true
+   pkill -KILL -f "/tmp/hcr-e2e12" 2>/dev/null || true
+
+   rm -rf /tmp/hcr-e2e12
+   test ! -e /tmp/hcr-e2e12
+   ! ps -ww -eo pid=,args= | grep -F "/tmp/hcr-e2e12" | grep -v grep
+   ! pgrep -f "$BIN"
+   ```
+
+### 判定标准（Pass / Fail）
+
+- `relay.log`、`host.log`、`connect.log` 全部存在于 `0700` `logs/` 目录下且文件权限严格为 `0600`；`serve` 启动 Banner、`host status`、`connect status` 均准确打印 `Log file:` 路径。
+- `relay.log` 包含 `event=started`、`host_registered`、`code_issued`、`pair_ready`、`pair_committed`、`bridge_closed`（含 `bytes_c2h`/`bytes_h2c`/`duration_ms`）、`host_renamed`、`client_revoked`；`host.log` 与 `connect.log` 记录完整连接/配对/会话事件；全部日志及 `stderr` 中 `access_token`、`code`、`psk`、`reconnect_token`、`csk`、`host_auth_sk`、`host_noise_sk` 出现次数均为 `0`。
+- `connect dial` 对 `stdout`/`stderr` 零日志污染；`HERDR_RELAY_LOG_NO_STDERR=1` 时 `serve` stderr 为空。
+- `host login --name devbox-a` 持久化至 `host.json` 与 Relay `state.json`，`C1` 省略 `--name` 自动绑定为 `devbox-a`；`host rename prodbox-b --json` 同步更新后新配对的 `C2` 自动获得 `prodbox-b` 并通过 `hc exec --on prodbox-b`。
+- 已有 `C1` 执行真实 `hc machine rename devbox-a prodbox-b` 后，`connect status` 仍保持 `connected`（非 `detached`），`hc exec --on prodbox-b` 正常，且 `connect rm prodbox-b` 完整删除底层 `bindings/<id>.json` 与 `hc` 条目。
+- `relay --help`、`relay enable --help`、`relay status --json`（`installed: false`）与真实 `launchd` 集成测试 `macos_relay_service_enable_status_disable` 全部通过，且未触碰用户真实 `~/Library/LaunchAgents/dev.herdr.relay.plist`。
+- `/tmp/hcr-e2e12` 清理彻底，无残留进程。
+
+---
+
 ## 验收结果汇总表（供测试执行器填报）
 
 | 场景编号 | 对应 AC / 范围 | 核心验证项 | 结果 | 关键观测数据 / 备注 |
@@ -1983,36 +2471,43 @@ chmod +x /tmp/hcr-e2e/pty_run.py
 | `E2E-09` | AC #9 | `0700`/`0600` 权限、`argv` 与 `hc machine ls` 零密钥 | PASS / FAIL | 核查路径与进程数 |
 | `E2E-10` | Teardown | `detached` 状态、`connect rm`、全量清理无残留 | PASS / FAIL | 残留进程数 = 0 |
 | `E2E-11` | README 补齐 | `HERDR_RELAY_TOKEN`、`--token`、`--tls-cert/key`、交互密码、二次复用、默认名、`--codes/--relay/--all`、`HERDR_RELAY_HC_BIN` | PASS / FAIL | 全链路覆盖与清理 |
+| `E2E-12` | 新特性全链路 | 三端滚动日志与零密钥脱敏、`host login --name`、`host rename`、`hc machine rename` 兼容、`relay` 持久化服务 | PASS / FAIL | 0600 日志 / 重命名 / launchd |
 
 ---
 
 ## README ↔ E2E 覆盖对照表
 
-下表确认 [README.md](../README.md) 中全部用户命令、选项与环境变量均已被 `E2E-00`–`E2E-11` 100% 覆盖：
+下表确认 [README.md](../README.md) 与 [README.zh-CN.md](../README.zh-CN.md) 中全部用户命令、选项与环境变量均已被 `E2E-00`–`E2E-12` 100% 覆盖：
 
 | README 操作链路 | CLI 命令 / 选项 / 环境变量 | 对应 E2E 场景 |
 | :--- | :--- | :--- |
-| 默认零配置启动中继（自动证书与 Token） | `herdr-relay serve --listen <ADDR>` | `E2E-01` §1、`E2E-08` §1、`E2E-09` |
+| 默认零配置启动中继（自动证书、Token 与日志路径） | `herdr-relay serve --listen <ADDR>` | `E2E-01` §1、`E2E-08` §1、`E2E-09`、`E2E-12` §2 |
 | 环境变量传入固定 AccessToken 启动中继 | `HERDR_RELAY_TOKEN=... herdr-relay serve` | `E2E-11` §2 |
 | 参数显式传入固定 AccessToken 启动中继 | `herdr-relay serve --token <TOKEN>` | `E2E-11` §2 |
 | 自定义 PEM 证书与私钥启动中继 | `herdr-relay serve --tls-cert <P> --tls-key <P>` | `E2E-11` §3 |
 | 反向代理明文模式（允许 loopback / 拒绝非 loopback） | `herdr-relay serve --no-tls --listen ...` | `E2E-01` §6、`E2E-03` §1 |
+| 持久化中继服务安装、状态查询与卸载 | `herdr-relay relay enable\|status [--json]\|disable` | `E2E-12` §5 |
+| 自定义状态/日志目录与服务模式静默 stderr | `HERDR_RELAY_STATE_DIR`、`HERDR_RELAY_LOG_NO_STDERR=1` | `E2E-12` §5 |
 | 被控端首次登录（非交互拒绝 / `[y/N]` 拒绝与锁定 / 错缺 Token） | `herdr-relay host login <URL> --token <TOK>` | `E2E-01` §2–5、`E2E-02` §2–3 |
+| 被控端首次登录设置自定义持久化主机名 | `herdr-relay host login <URL> --name <NAME>` | `E2E-12` §2 |
 | 被控端首次登录通过环境变量传 Token | `HERDR_RELAY_TOKEN=... herdr-relay host login <URL>` | `E2E-11` §2 |
 | 被控端首次登录省略 `--token` 交互隐式输入 | `herdr-relay host login <URL>`（PTY `Relay AccessToken:`） | `E2E-11` §3 |
 | 已登录 Relay 二次 `host login` 复用连接无中断增发 | `herdr-relay host login <URL>` | `E2E-11` §4、`E2E-05` §1 |
 | 被控端同时接入多个 Relay | `herdr-relay host login <URL_1>` + `<URL_2>` | `E2E-05` §1、`E2E-11` §5 |
-| 被控端状态查询（表格 + JSON） | `herdr-relay host status [--json]` | `E2E-05` §3、`E2E-08`、`E2E-11` §5 |
+| 被控机重命名并同步 Relay 与新配对默认名 | `herdr-relay host rename <NEW_NAME> [--json]` | `E2E-12` §3 |
+| 被控端状态查询（主机名、表格、JSON 与 `Log file:`） | `herdr-relay host status [--json]` | `E2E-05` §3、`E2E-08`、`E2E-11` §5、`E2E-12` §2–3 |
 | 被控端常驻守护进程自动拉起与重启恢复 | `herdr-relay host daemon` | `E2E-01` §4、`E2E-08` §3、`E2E-09` |
-| 控制端绑定（省略 `--name`/`--json` 默认命名与文本输出） | `herdr-relay connect add <PAIR>` | `E2E-11` §3 |
+| 控制端绑定（省略 `--name`/`--json`，采用 Host 自定义默认名） | `herdr-relay connect add <PAIR>` | `E2E-11` §3、`E2E-12` §2–3 |
 | 控制端绑定（自定义 `--name`、`--json`、零 Token） | `herdr-relay connect add <PAIR> --name <N> --json` | `E2E-02` §4、`E2E-04`、`E2E-05` §1 |
 | 日常 `hc` 全量操作（并发 + 大帧 + 背压） | `hc ls`、`exec --on`、`file read/write/edit --on`、`run --on --bg`、`put`、`attach`、`kill` | `E2E-05` §2、`E2E-06` |
-| 控制端状态查询（表格 + JSON + `needs_login` + `detached`） | `herdr-relay connect status [--json]` | `E2E-05` §3、`E2E-07` §2、`E2E-10` §1 |
-| 吊销单个控制端（在线秒级 + 离线对账） | `herdr-relay host revoke <CLIENT_ID>` | `E2E-07` §1–2、`E2E-08` §3 |
+| 控制端本地改名与 `binding_id` 兼容 | `hc machine rename <OLD> <NEW>` + `connect status`/`connect rm` | `E2E-12` §3 |
+| 控制端状态查询（表格、JSON、`needs_login`、`detached`、`Log file:`） | `herdr-relay connect status [--json]` | `E2E-05` §3、`E2E-07` §2、`E2E-10` §1、`E2E-12` §2–3 |
+| 吊销单个控制端（在线秒级 + 离线对账） | `herdr-relay host revoke <CLIENT_ID>` | `E2E-07` §1–2、`E2E-08` §3、`E2E-12` §3 |
 | 作废未消费待配对码（全局与单 Relay） | `herdr-relay host revoke --codes [--relay <URL>]` | `E2E-11` §5 |
 | 断开并注销指定 Relay 及其下全部控制端 | `herdr-relay host revoke --relay <URL>` | `E2E-11` §5 |
 | 吊销全部 Relay 与全部控制端授权 | `herdr-relay host revoke --all` | `E2E-11` §5 |
 | 控制端原地重配对（非交互 + TTY `hc machine login`） | `herdr-relay connect add --replace --name <N> <PAIR>` | `E2E-07` §3 |
-| 控制端移除绑定（本地 + `hc` + 远端解绑） | `herdr-relay connect rm <NAME>` | `E2E-10` §1 |
+| 控制端移除绑定（本地 + `hc` + 远端解绑，兼容改名） | `herdr-relay connect rm <NAME>` | `E2E-10` §1、`E2E-12` §3 |
 | 自定义 `hc` 二进制路径环境变量 | `HERDR_RELAY_HC_BIN=<PATH>` | `E2E-11` §6 |
-| 本地目录与凭证权限、进程与配置零密钥泄露 | `0700` / `0600`、`ps -ww`、`hc machine ls --json` | `E2E-09` |
+| 三端结构化日志、权限、零密钥脱敏与 `connect dial` 零 stdio 污染 | `logs/{relay,host,connect}.log`、`0700`/`0600`、`connect dial` | `E2E-12` §2、§4 |
+| 本地目录与凭证权限、进程与配置零密钥泄露 | `0700` / `0600`、`ps -ww`、`hc machine ls --json` | `E2E-09`、`E2E-12` §4 |

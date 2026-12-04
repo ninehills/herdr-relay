@@ -10,6 +10,8 @@ use herdr_relay_core::ipc::{
     HostDaemonRequest, HostDaemonResponse, read_ipc_frame, write_ipc_frame,
 };
 #[cfg(unix)]
+use herdr_relay_core::logging::Logger;
+#[cfg(unix)]
 use herdr_relay_core::storage::{HostIdentityFile, RelaysFile, ensure_dir_0700};
 #[cfg(unix)]
 use herdr_relay_core::tls::install_crypto_provider;
@@ -22,7 +24,7 @@ use tokio::task::JoinHandle;
 use crate::config::HostDaemonConfig;
 use crate::error::HostError;
 #[cfg(unix)]
-use crate::pool::{ActiveStreams, RelayPool, RelayStore};
+use crate::pool::{ActiveStreams, HostIdentityStore, RelayPool, RelayStore};
 
 #[cfg(unix)]
 const ACCEPT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -58,10 +60,20 @@ impl RunningHostDaemon {
 
     #[cfg(unix)]
     pub async fn shutdown(self) {
+        self.pool.logger().info(
+            "host.daemon",
+            "shutdown_started",
+            &[("host_id", &self.host_id)],
+        );
         let _sent = self.shutdown_tx.send(true);
         drop(tokio::time::timeout(ACCEPT_SHUTDOWN_TIMEOUT, self.accept_task).await);
         self.pool.shutdown_all().await;
         drop(std::fs::remove_file(&self.socket_path));
+        self.pool.logger().info(
+            "host.daemon",
+            "shutdown_complete",
+            &[("host_id", &self.host_id)],
+        );
     }
 
     #[cfg(not(unix))]
@@ -75,12 +87,18 @@ impl RunningHostDaemon {
 pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon, HostError> {
     install_crypto_provider();
     config.validate()?;
+    let logger = Logger::open(config.log.clone())?;
     ensure_dir_0700(&config.config_dir)?;
 
-    let identity = Arc::new(HostIdentityFile::load_or_create(&config.config_dir)?);
+    let identity_file = HostIdentityFile::load_or_create(&config.config_dir)?;
+    let host_id = identity_file.host_id.clone();
     let relays_file = RelaysFile::load_or_empty(&config.config_dir)?;
     let listener = herdr_relay_core::ipc::bind_daemon_listener(&config.socket_path)?;
 
+    let identity = Arc::new(HostIdentityStore::new(
+        config.config_dir.clone(),
+        identity_file,
+    ));
     let store = Arc::new(RelayStore::new(config.config_dir.clone(), relays_file));
     let active_streams = Arc::new(ActiveStreams::new());
     let pool = Arc::new(RelayPool::new(
@@ -88,8 +106,9 @@ pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon,
         Arc::clone(&identity),
         store,
         active_streams,
+        logger.clone(),
     ));
-    pool.restore_from_store().await?;
+    let restored_relays = pool.restore_from_store().await?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let pool_clone = Arc::clone(&pool);
@@ -98,8 +117,23 @@ pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon,
         run_ipc_accept_loop(listener, pool_clone, request_timeout, shutdown_rx).await;
     });
 
+    let host_name = identity.current_host_name();
+    let socket_display = config.socket_path.display().to_string();
+    let log_file_display = logger.path().display().to_string();
+    logger.info(
+        "host.daemon",
+        "started",
+        &[
+            ("host_id", &host_id),
+            ("host_name", &host_name),
+            ("socket", &socket_display),
+            ("restored_relays", &restored_relays),
+            ("log_file", &log_file_display),
+        ],
+    );
+
     Ok(RunningHostDaemon {
-        host_id: identity.host_id.clone(),
+        host_id,
         socket_path: config.socket_path,
         pool,
         shutdown_tx,
@@ -191,6 +225,58 @@ async fn handle_ipc_connection(
 
 #[cfg(unix)]
 async fn dispatch_request(pool: &Arc<RelayPool>, request: HostDaemonRequest) -> HostDaemonResponse {
+    let (op, is_mutating) = ipc_request_meta(&request);
+    let response = execute_ipc_request(pool, request).await;
+    log_ipc_outcome(pool, op, is_mutating, &response);
+    response
+}
+
+#[cfg(unix)]
+fn ipc_request_meta(request: &HostDaemonRequest) -> (&'static str, bool) {
+    match request {
+        HostDaemonRequest::Ping => ("ping", false),
+        HostDaemonRequest::GetRelay { .. } => ("get_relay", false),
+        HostDaemonRequest::Login { .. } => ("login", true),
+        HostDaemonRequest::Rename { .. } => ("rename", true),
+        HostDaemonRequest::Status => ("status", false),
+        HostDaemonRequest::RevokeClient { .. } => ("revoke_client", true),
+        HostDaemonRequest::RevokeRelay { .. } => ("revoke_relay", true),
+        HostDaemonRequest::RevokeCodes { .. } => ("revoke_codes", true),
+        HostDaemonRequest::RevokeAll => ("revoke_all", true),
+    }
+}
+
+#[cfg(unix)]
+fn log_ipc_outcome(
+    pool: &RelayPool,
+    op: &'static str,
+    is_mutating: bool,
+    response: &HostDaemonResponse,
+) {
+    if let HostDaemonResponse::Error { code, message } = response {
+        pool.logger().warn(
+            "host.daemon",
+            "ipc_request",
+            &[
+                ("op", &op),
+                ("ok", &false),
+                ("code", code),
+                ("err", message),
+            ],
+        );
+        return;
+    }
+    if is_mutating {
+        pool.logger()
+            .info("host.daemon", "ipc_request", &[("op", &op), ("ok", &true)]);
+    }
+}
+
+#[cfg(unix)]
+async fn execute_ipc_request(
+    pool: &Arc<RelayPool>,
+    request: HostDaemonRequest,
+) -> HostDaemonResponse {
     match request {
         HostDaemonRequest::Ping => HostDaemonResponse::Pong,
         HostDaemonRequest::GetRelay { relay_url } => handle_get_relay(pool, &relay_url),
@@ -198,18 +284,33 @@ async fn dispatch_request(pool: &Arc<RelayPool>, request: HostDaemonRequest) -> 
             relay_url,
             relay_fp,
             access_token,
-        } => match pool.login(relay_url, relay_fp, access_token).await {
+            host_name,
+        } => match pool
+            .login(relay_url, relay_fp, access_token, host_name)
+            .await
+        {
             Ok(out) => HostDaemonResponse::LoginOk {
                 pairing_string: out.pairing_string,
                 exp: out.exp,
                 host_id: out.host_id,
                 fingerprint_saved: out.fingerprint_saved,
+                host_name: Some(out.host_name),
+            },
+            Err(err) => error_response(&err),
+        },
+        HostDaemonRequest::Rename { host_name } => match pool.rename(host_name) {
+            Ok(out) => HostDaemonResponse::RenameOk {
+                host_name: out.host_name,
+                previous_name: out.previous_name,
+                synced_relays: out.synced_relays,
             },
             Err(err) => error_response(&err),
         },
         HostDaemonRequest::Status => match pool.status() {
             Ok(snapshot) => HostDaemonResponse::StatusOk {
                 host_id: snapshot.host_id,
+                host_name: Some(snapshot.host_name),
+                log_file: Some(snapshot.log_file),
                 relays: snapshot.relays,
                 clients: snapshot.clients,
             },

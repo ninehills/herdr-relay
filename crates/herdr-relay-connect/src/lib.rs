@@ -16,6 +16,7 @@ pub use crate::config::{
 pub use crate::dial::{best_effort_unbind, dial_with_io, run_connect_dial};
 pub use crate::error::ConnectError;
 pub use crate::hc::{
-    HcMachineView, build_via_target, hc_machine_add, hc_machine_login, hc_machine_ls, hc_machine_rm,
+    HcMachineView, build_via_target, extract_binding_id_from_via_target, hc_machine_add,
+    hc_machine_login, hc_machine_ls, hc_machine_rm,
 };
 pub use crate::pair::{PairOptions, PairResult, pair_machine};

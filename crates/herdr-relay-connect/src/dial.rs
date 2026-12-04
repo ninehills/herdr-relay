@@ -6,6 +6,7 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use herdr_relay_core::crypto::{DataInitiator, NoiseSession};
 use herdr_relay_core::error::{CoreError, ErrorCode};
+use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::{
     ClientStreamMsg, ClientStreamServerMsg, MAX_SUBFRAME_PLAINTEXT, PATH_CLIENT_STREAM, SubFrame,
 };
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::ConnectConfig;
+use crate::config::{ConnectConfig, log_info, log_warn};
 
 const PERMISSION_DENIED_REVOKED: &str =
     "Permission denied (publickey): client revoked; re-pair with herdr-relay connect add --replace";
@@ -35,19 +36,55 @@ const STDIN_DUPLEX_BUFFER_BYTES: usize = 64 * 1024;
 const UNBIND_CLOSE_WAIT: Duration = Duration::from_millis(500);
 
 enum HandshakeFailure {
-    Auth(&'static str),
+    Auth {
+        stderr_msg: &'static str,
+        stage: &'static str,
+        reason: String,
+    },
     Transport(String),
 }
 
 enum LoopAction {
     Continue,
-    Done(u8),
+    Done {
+        exit_code: u8,
+        reason: String,
+        auth_error: Option<String>,
+    },
+}
+
+impl LoopAction {
+    fn done(exit_code: u8, reason: impl Into<String>) -> Self {
+        Self::Done {
+            exit_code,
+            reason: reason.into(),
+            auth_error: None,
+        }
+    }
+}
+
+struct StreamStats {
+    bytes_tx: u64,
+    bytes_rx: u64,
+}
+
+struct StreamOutcome {
+    exit_code: u8,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    duration_ms: u128,
+    reason: String,
+    auth_error: Option<String>,
 }
 
 struct DialIo<R, W, E> {
     stdin: R,
     stdout: W,
     stderr: E,
+}
+
+fn add_bytes(counter: &mut u64, len: usize) {
+    *counter = counter.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
 }
 
 fn map_remote_exit_code(code: i32) -> u8 {
@@ -98,9 +135,13 @@ async fn connect_and_authenticate(
     match reply {
         ClientStreamServerMsg::Ready => Ok(ws),
         ClientStreamServerMsg::Error {
-            code: ErrorCode::ClientRevoked | ErrorCode::AuthFailed,
+            code: code @ (ErrorCode::ClientRevoked | ErrorCode::AuthFailed),
             ..
-        } => Err(HandshakeFailure::Auth(PERMISSION_DENIED_REVOKED)),
+        } => Err(HandshakeFailure::Auth {
+            stderr_msg: PERMISSION_DENIED_REVOKED,
+            stage: "relay_auth",
+            reason: code.as_str().to_owned(),
+        }),
         ClientStreamServerMsg::Error { code, message } => {
             Err(HandshakeFailure::Transport(format!("{code}: {message}")))
         }
@@ -123,13 +164,21 @@ async fn establish_data_session(
     let msg2 = match recv_binary(&mut ws, config.connect_timeout).await {
         Ok(bytes) => bytes,
         Err(CoreError::Closed(_) | CoreError::InvalidFrame(_)) => {
-            return Err(HandshakeFailure::Auth(PERMISSION_DENIED_E2EE));
+            return Err(HandshakeFailure::Auth {
+                stderr_msg: PERMISSION_DENIED_E2EE,
+                stage: "noise_handshake",
+                reason: "host_rejected_handshake".to_owned(),
+            });
         }
         Err(err) => return Err(HandshakeFailure::Transport(err.to_string())),
     };
     let mut noise = initiator
         .finish(&msg2)
-        .map_err(|_| HandshakeFailure::Auth(PERMISSION_DENIED_E2EE))?;
+        .map_err(|_| HandshakeFailure::Auth {
+            stderr_msg: PERMISSION_DENIED_E2EE,
+            stage: "noise_handshake",
+            reason: "noise_verify_failed".to_owned(),
+        })?;
 
     let open_plain = SubFrame::Open { cmd: remote_cmd }
         .encode()
@@ -190,6 +239,7 @@ async fn enqueue_control_msg(tx: &mpsc::Sender<Message>, msg: Message, timeout: 
 
 async fn handle_decrypted_subframe<W, E>(
     subframe: SubFrame,
+    stats: &mut StreamStats,
     stdout: &mut W,
     stderr: &mut E,
 ) -> LoopAction
@@ -199,24 +249,26 @@ where
 {
     match subframe {
         SubFrame::Stdout(data) => {
+            add_bytes(&mut stats.bytes_rx, data.len());
             if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
-                return LoopAction::Done(EXIT_TRANSPORT_ERROR);
+                return LoopAction::done(EXIT_TRANSPORT_ERROR, "stdout_write_failed");
             }
             LoopAction::Continue
         }
         SubFrame::Stderr(data) => {
+            add_bytes(&mut stats.bytes_rx, data.len());
             drop(stderr.write_all(&data).await);
             drop(stderr.flush().await);
             LoopAction::Continue
         }
         SubFrame::Exit(code) => {
             flush_outputs(stdout, stderr).await;
-            LoopAction::Done(map_remote_exit_code(code))
+            LoopAction::done(map_remote_exit_code(code), "remote_exit")
         }
         SubFrame::Error { code, message } => {
-            let line = if code == ErrorCode::ClientRevoked.as_str()
-                || code == ErrorCode::AuthFailed.as_str()
-            {
+            let is_auth =
+                code == ErrorCode::ClientRevoked.as_str() || code == ErrorCode::AuthFailed.as_str();
+            let line = if is_auth {
                 format!(
                     "Permission denied (publickey): {message}; re-pair with herdr-relay connect add --replace"
                 )
@@ -224,7 +276,11 @@ where
                 format!("herdr-relay connect dial: {code}: {message}")
             };
             write_err_line(stderr, &line).await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::Done {
+                exit_code: EXIT_TRANSPORT_ERROR,
+                reason: format!("remote_error:{code}"),
+                auth_error: is_auth.then_some(code),
+            }
         }
         SubFrame::Open { .. }
         | SubFrame::Stdin(_)
@@ -236,7 +292,7 @@ where
                 "herdr-relay connect dial: unexpected subframe from remote host",
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "unexpected_subframe")
         }
     }
 }
@@ -246,6 +302,48 @@ struct StreamContext<'a> {
     heartbeat: &'a mut HeartbeatState,
     tx: &'a mpsc::Sender<Message>,
     pong_timeout: Duration,
+    stats: &'a mut StreamStats,
+}
+
+struct StdinContext<'a> {
+    noise: &'a mut NoiseSession,
+    stdin_closed: &'a mut bool,
+    stats: &'a mut StreamStats,
+}
+
+async fn handle_binary_frame<W, E>(
+    ciphertext: &[u8],
+    ctx: &mut StreamContext<'_>,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> LoopAction
+where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    let plain = match ctx.noise.decrypt(ciphertext) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            write_err_line(
+                stderr,
+                &format!("herdr-relay connect dial: decrypt failed: {err}"),
+            )
+            .await;
+            return LoopAction::done(EXIT_TRANSPORT_ERROR, "decrypt_failed");
+        }
+    };
+    let subframe = match SubFrame::decode(&plain) {
+        Ok(frame) => frame,
+        Err(err) => {
+            write_err_line(
+                stderr,
+                &format!("herdr-relay connect dial: invalid subframe: {err}"),
+            )
+            .await;
+            return LoopAction::done(EXIT_TRANSPORT_ERROR, "invalid_subframe");
+        }
+    };
+    handle_decrypted_subframe(subframe, ctx.stats, stdout, stderr).await
 }
 
 async fn handle_ws_message<W, E>(
@@ -259,34 +357,10 @@ where
     E: AsyncWrite + Unpin,
 {
     match msg {
-        Message::Binary(ciphertext) => {
-            let plain = match ctx.noise.decrypt(&ciphertext) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    write_err_line(
-                        stderr,
-                        &format!("herdr-relay connect dial: decrypt failed: {err}"),
-                    )
-                    .await;
-                    return LoopAction::Done(EXIT_TRANSPORT_ERROR);
-                }
-            };
-            let subframe = match SubFrame::decode(&plain) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    write_err_line(
-                        stderr,
-                        &format!("herdr-relay connect dial: invalid subframe: {err}"),
-                    )
-                    .await;
-                    return LoopAction::Done(EXIT_TRANSPORT_ERROR);
-                }
-            };
-            handle_decrypted_subframe(subframe, stdout, stderr).await
-        }
+        Message::Binary(ciphertext) => handle_binary_frame(&ciphertext, ctx, stdout, stderr).await,
         Message::Ping(data) => {
             if !enqueue_control_msg(ctx.tx, Message::Pong(data), ctx.pong_timeout).await {
-                return LoopAction::Done(EXIT_TRANSPORT_ERROR);
+                return LoopAction::done(EXIT_TRANSPORT_ERROR, "outbound_closed");
             }
             LoopAction::Continue
         }
@@ -301,7 +375,7 @@ where
                 "herdr-relay connect dial: remote stream closed before exit",
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "remote_closed_before_exit")
         }
         Message::Text(_) | Message::Frame(_) => {
             write_err_line(
@@ -309,7 +383,7 @@ where
                 "herdr-relay connect dial: unexpected non-binary websocket frame",
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "unexpected_ws_frame")
         }
     }
 }
@@ -317,24 +391,27 @@ where
 async fn handle_stdin_event<E: AsyncWrite + Unpin>(
     event: Option<(mpsc::OwnedPermit<Message>, usize)>,
     buf: &[u8],
-    noise: &mut NoiseSession,
-    stdin_closed: &mut bool,
+    ctx: &mut StdinContext<'_>,
     stderr: &mut E,
 ) -> LoopAction {
     let Some((permit, n)) = event else {
         write_err_line(stderr, "herdr-relay connect dial: outbound stream closed").await;
-        return LoopAction::Done(EXIT_TRANSPORT_ERROR);
+        return LoopAction::done(EXIT_TRANSPORT_ERROR, "outbound_closed");
     };
     let subframe = if n == 0 {
-        *stdin_closed = true;
+        *ctx.stdin_closed = true;
         SubFrame::EofStdin
     } else {
         let Some(slice) = buf.get(..n) else {
-            return LoopAction::Done(EXIT_TRANSPORT_ERROR);
+            return LoopAction::done(EXIT_TRANSPORT_ERROR, "stdin_slice_failed");
         };
+        add_bytes(&mut ctx.stats.bytes_tx, n);
         SubFrame::Stdin(Bytes::copy_from_slice(slice))
     };
-    let encoded = match subframe.encode().and_then(|plain| noise.encrypt(&plain)) {
+    let encoded = match subframe
+        .encode()
+        .and_then(|plain| ctx.noise.encrypt(&plain))
+    {
         Ok(ct) => ct,
         Err(err) => {
             write_err_line(
@@ -342,7 +419,7 @@ async fn handle_stdin_event<E: AsyncWrite + Unpin>(
                 &format!("herdr-relay connect dial: encrypt failed: {err}"),
             )
             .await;
-            return LoopAction::Done(EXIT_TRANSPORT_ERROR);
+            return LoopAction::done(EXIT_TRANSPORT_ERROR, "encrypt_failed");
         }
     };
     permit.send(Message::Binary(Bytes::from(encoded)));
@@ -360,7 +437,7 @@ async fn handle_heartbeat_tick<E: AsyncWrite + Unpin>(
             if enqueue_control_msg(tx, Message::Ping(Bytes::new()), pong_timeout).await {
                 LoopAction::Continue
             } else {
-                LoopAction::Done(EXIT_TRANSPORT_ERROR)
+                LoopAction::done(EXIT_TRANSPORT_ERROR, "outbound_closed")
             }
         }
         HeartbeatAction::TimedOut => {
@@ -369,7 +446,7 @@ async fn handle_heartbeat_tick<E: AsyncWrite + Unpin>(
                 "herdr-relay connect dial: websocket heartbeat timed out",
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "heartbeat_timeout")
         }
     }
 }
@@ -393,7 +470,7 @@ where
                 &format!("herdr-relay connect dial: websocket error: {err}"),
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "ws_read_error")
         }
         None => {
             flush_outputs(stdout, stderr).await;
@@ -402,7 +479,7 @@ where
                 "herdr-relay connect dial: remote stream closed before exit",
             )
             .await;
-            LoopAction::Done(EXIT_TRANSPORT_ERROR)
+            LoopAction::done(EXIT_TRANSPORT_ERROR, "remote_closed_before_exit")
         }
     }
 }
@@ -412,12 +489,13 @@ async fn run_stream_loop<R, W, E>(
     mut noise: NoiseSession,
     config: &ConnectConfig,
     io: &mut DialIo<R, W, E>,
-) -> u8
+) -> StreamOutcome
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
+    let started = Instant::now();
     let (ws_sink, mut ws_stream) = ws.split();
     let (tx, rx) = mpsc::channel::<Message>(OUTBOUND_CHANNEL_CAPACITY);
     let writer_task = spawn_ws_writer(ws_sink, rx, config.heartbeat.pong_timeout);
@@ -426,8 +504,12 @@ where
     // Heap-allocate the 32 KiB stdin buffer so the async future stays small.
     let mut stdin_buf = vec![0_u8; MAX_SUBFRAME_PLAINTEXT];
     let mut stdin_closed = false;
+    let mut stats = StreamStats {
+        bytes_tx: 0,
+        bytes_rx: 0,
+    };
 
-    let exit_code = loop {
+    let (exit_code, reason, auth_error) = loop {
         let deadline = heartbeat.next_deadline();
         let action = tokio::select! {
             () = tokio::time::sleep_until(deadline) => {
@@ -439,21 +521,141 @@ where
                     heartbeat: &mut heartbeat,
                     tx: &tx,
                     pong_timeout: config.heartbeat.pong_timeout,
+                    stats: &mut stats,
                 };
                 handle_ws_next(next_ws, &mut ctx, &mut io.stdout, &mut io.stderr).await
             }
             stdin_ev = read_stdin_with_permit(&tx, &mut io.stdin, &mut stdin_buf), if !stdin_closed => {
-                handle_stdin_event(stdin_ev, &stdin_buf, &mut noise, &mut stdin_closed, &mut io.stderr).await
+                let mut ctx = StdinContext {
+                    noise: &mut noise,
+                    stdin_closed: &mut stdin_closed,
+                    stats: &mut stats,
+                };
+                handle_stdin_event(stdin_ev, &stdin_buf, &mut ctx, &mut io.stderr).await
             }
         };
-        if let LoopAction::Done(code) = action {
-            break code;
+        if let LoopAction::Done {
+            exit_code,
+            reason,
+            auth_error,
+        } = action
+        {
+            break (exit_code, reason, auth_error);
         }
     };
 
     drop(tx);
     drop(tokio::time::timeout(Duration::from_secs(1), writer_task).await);
-    exit_code
+    StreamOutcome {
+        exit_code,
+        bytes_tx: stats.bytes_tx,
+        bytes_rx: stats.bytes_rx,
+        duration_ms: started.elapsed().as_millis(),
+        reason,
+        auth_error,
+    }
+}
+
+async fn report_handshake_failure<E: AsyncWrite + Unpin>(
+    logger: Option<&Logger>,
+    binding: &BindingFile,
+    failure: HandshakeFailure,
+    stderr: &mut E,
+) {
+    match failure {
+        HandshakeFailure::Auth {
+            stderr_msg,
+            stage,
+            reason,
+        } => {
+            log_warn(
+                logger,
+                "connect.dial",
+                "dial_auth_failed",
+                &[
+                    ("binding_id", &binding.binding_id),
+                    ("client_id", &binding.client_id),
+                    ("relay", &binding.relay_url),
+                    ("stage", &stage),
+                    ("reason", &reason),
+                ],
+            );
+            write_err_line(stderr, stderr_msg).await;
+        }
+        HandshakeFailure::Transport(msg) => {
+            log_warn(
+                logger,
+                "connect.dial",
+                "dial_transport_failed",
+                &[
+                    ("binding_id", &binding.binding_id),
+                    ("relay", &binding.relay_url),
+                    ("err", &msg),
+                ],
+            );
+            write_err_line(stderr, &format!("herdr-relay connect dial: {msg}")).await;
+        }
+    }
+}
+
+fn log_dial_outcome(logger: Option<&Logger>, binding: &BindingFile, outcome: &StreamOutcome) {
+    if let Some(reason) = &outcome.auth_error {
+        log_warn(
+            logger,
+            "connect.dial",
+            "dial_auth_failed",
+            &[
+                ("binding_id", &binding.binding_id),
+                ("client_id", &binding.client_id),
+                ("relay", &binding.relay_url),
+                ("stage", &"host_subframe"),
+                ("reason", reason),
+            ],
+        );
+    }
+    let fields: [(&str, &dyn std::fmt::Display); 7] = [
+        ("binding_id", &binding.binding_id),
+        ("client_id", &binding.client_id),
+        ("exit_code", &outcome.exit_code),
+        ("bytes_tx", &outcome.bytes_tx),
+        ("bytes_rx", &outcome.bytes_rx),
+        ("duration_ms", &outcome.duration_ms),
+        ("reason", &outcome.reason),
+    ];
+    if outcome.reason == "remote_exit" {
+        log_info(logger, "connect.dial", "dial_closed", &fields);
+    } else {
+        log_warn(logger, "connect.dial", "dial_closed", &fields);
+    }
+}
+
+async fn load_binding_or_report<E: AsyncWrite + Unpin>(
+    config: &ConnectConfig,
+    binding_id: &BindingId,
+    logger: Option<&Logger>,
+    stderr: &mut E,
+) -> Option<BindingFile> {
+    match BindingFile::load(&config.config_dir, binding_id) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            log_warn(
+                logger,
+                "connect.dial",
+                "dial_transport_failed",
+                &[
+                    ("binding_id", binding_id),
+                    ("relay", &"unknown"),
+                    ("err", &err),
+                ],
+            );
+            write_err_line(
+                stderr,
+                &format!("herdr-relay connect dial: failed to load binding {binding_id}: {err}"),
+            )
+            .await;
+            None
+        }
+    }
 }
 
 pub async fn dial_with_io<R, W, E>(
@@ -470,37 +672,59 @@ where
     E: AsyncWrite + Unpin,
 {
     install_crypto_provider();
-    let binding = match BindingFile::load(&config.config_dir, binding_id) {
-        Ok(file) => file,
-        Err(err) => {
-            write_err_line(
-                &mut stderr,
-                &format!("herdr-relay connect dial: failed to load binding {binding_id}: {err}"),
-            )
-            .await;
-            return EXIT_TRANSPORT_ERROR;
-        }
+    let logger = config.open_logger();
+    let Some(binding) =
+        load_binding_or_report(config, binding_id, logger.as_ref(), &mut stderr).await
+    else {
+        return EXIT_TRANSPORT_ERROR;
     };
 
+    let has_remote_cmd = remote_cmd.as_deref().is_some_and(|cmd| !cmd.is_empty());
+    log_info(
+        logger.as_ref(),
+        "connect.dial",
+        "dial_started",
+        &[
+            ("binding_id", binding_id),
+            ("host_id", &binding.host_id),
+            ("client_id", &binding.client_id),
+            ("relay", &binding.relay_url),
+            ("has_remote_cmd", &has_remote_cmd),
+        ],
+    );
+
+    let handshake_started = Instant::now();
     let (ws, noise) =
         match establish_data_session(config, &binding, remote_cmd.unwrap_or_default()).await {
             Ok(session) => session,
-            Err(HandshakeFailure::Auth(msg)) => {
-                write_err_line(&mut stderr, msg).await;
-                return EXIT_TRANSPORT_ERROR;
-            }
-            Err(HandshakeFailure::Transport(msg)) => {
-                write_err_line(&mut stderr, &format!("herdr-relay connect dial: {msg}")).await;
+            Err(failure) => {
+                report_handshake_failure(logger.as_ref(), &binding, failure, &mut stderr).await;
                 return EXIT_TRANSPORT_ERROR;
             }
         };
+
+    let handshake_ms = handshake_started.elapsed().as_millis();
+    log_info(
+        logger.as_ref(),
+        "connect.dial",
+        "dial_connected",
+        &[
+            ("binding_id", binding_id),
+            ("host_id", &binding.host_id),
+            ("client_id", &binding.client_id),
+            ("relay", &binding.relay_url),
+            ("handshake_ms", &handshake_ms),
+        ],
+    );
 
     let mut io = DialIo {
         stdin,
         stdout,
         stderr,
     };
-    run_stream_loop(ws, noise, config, &mut io).await
+    let outcome = run_stream_loop(ws, noise, config, &mut io).await;
+    log_dial_outcome(logger.as_ref(), &binding, &outcome);
+    outcome.exit_code
 }
 
 fn read_stdin_once(stdin: &mut std::io::StdinLock<'_>, buf: &mut [u8]) -> Option<usize> {

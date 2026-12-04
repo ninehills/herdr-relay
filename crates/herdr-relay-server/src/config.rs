@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::types::SecretString;
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 
@@ -77,6 +78,7 @@ pub struct RelayConfig {
     pub max_pending_codes_per_host: usize,
     pub rate_limits: RateLimitConfig,
     pub cert_renew_before_secs: i64,
+    pub log: LogConfig,
 }
 
 impl RelayConfig {
@@ -136,6 +138,11 @@ impl RelayConfig {
         if self.max_pending_codes_per_host == 0 {
             return Err(ServerError::InvalidConfig(
                 "max_pending_codes_per_host must be greater than zero".to_owned(),
+            ));
+        }
+        if self.log.max_bytes == 0 {
+            return Err(ServerError::InvalidConfig(
+                "log max_bytes must be greater than zero".to_owned(),
             ));
         }
         Ok(())

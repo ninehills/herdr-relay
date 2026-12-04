@@ -2,6 +2,7 @@ pub mod base62;
 pub mod crypto;
 pub mod error;
 pub mod ipc;
+pub mod logging;
 pub mod protocol;
 pub mod storage;
 pub mod tls;

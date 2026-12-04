@@ -15,6 +15,12 @@ pub enum ServerError {
     #[error("tls error: {0}")]
     Tls(String),
 
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(String),
+
+    #[error("service error: {0}")]
+    Service(String),
+
     #[error("server state lock poisoned")]
     StatePoisoned,
 }

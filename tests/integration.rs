@@ -10,6 +10,8 @@ mod ac_recovery_security;
 mod ac_scale_revoke;
 #[path = "integration/ac_tls_auth.rs"]
 mod ac_tls_auth;
+#[path = "integration/ac_v2_features.rs"]
+mod ac_v2_features;
 
 use std::fs;
 use std::io::Cursor;
@@ -19,14 +21,16 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use herdr_relay_connect::{ConnectConfig, PairOptions, PairResult, dial_with_io, pair_machine};
+use herdr_relay_core::logging::LogConfig;
+use herdr_relay_core::storage::{connect_log_path, host_log_path, relay_log_path};
 use herdr_relay_core::tls::install_crypto_provider;
 use herdr_relay_core::types::{BindingId, SecretString, SpkiFingerprint};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 use herdr_relay_host::cli::{
-    HostLoginIo, run_host_login_with_io, run_host_revoke_to, run_host_status_to,
+    HostLoginIo, run_host_login_with_io, run_host_rename_to, run_host_revoke_to, run_host_status_to,
 };
 use herdr_relay_host::config::{
-    HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRevokeArgs, HostStatusArgs,
+    HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRenameArgs, HostRevokeArgs, HostStatusArgs,
 };
 use herdr_relay_host::daemon::{RunningHostDaemon, start_daemon};
 use herdr_relay_server::{RateLimitConfig, RelayConfig, RelayTlsMode, RunningRelay};
@@ -125,6 +129,7 @@ async fn spawn_relay_process(
         .arg(listen_addr.to_string())
         .args(extra_args)
         .env("XDG_STATE_HOME", xdg_state_home)
+        .env_remove("HERDR_RELAY_STATE_DIR")
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("HERDR_RELAY_TOKEN")
         .stdin(Stdio::null())
@@ -185,11 +190,31 @@ async fn read_relay_banner(
     Ok((addr, spki_fp, lines.join("\n")))
 }
 
+fn test_log_config(path: PathBuf, max_bytes: u64, max_files: usize) -> LogConfig {
+    LogConfig {
+        path,
+        max_bytes,
+        max_files,
+        mirror_stderr: false,
+    }
+}
+
 async fn start_in_process_relay(
     state_dir: PathBuf,
     tls_mode: RelayTlsMode,
     access_token_override: Option<SecretString>,
     code_ttl: Duration,
+) -> TestResult<RunningRelay> {
+    let log = test_log_config(relay_log_path(&state_dir), 1024 * 1024, 3);
+    start_in_process_relay_with_log(state_dir, tls_mode, access_token_override, code_ttl, log).await
+}
+
+async fn start_in_process_relay_with_log(
+    state_dir: PathBuf,
+    tls_mode: RelayTlsMode,
+    access_token_override: Option<SecretString>,
+    code_ttl: Duration,
+    log: LogConfig,
 ) -> TestResult<RunningRelay> {
     let config = RelayConfig {
         listen_addr: loopback_ephemeral(),
@@ -211,6 +236,7 @@ async fn start_in_process_relay(
             window: Duration::from_secs(60),
         },
         cert_renew_before_secs: 30 * 86_400,
+        log,
     };
     Ok(RunningRelay::start(config).await?)
 }
@@ -220,10 +246,21 @@ async fn start_host_daemon(
     hc_bin: PathBuf,
     reconnect_initial: Duration,
 ) -> TestResult<RunningHostDaemon> {
+    let log = test_log_config(host_log_path(&config_dir), 1024 * 1024, 3);
+    start_host_daemon_with_log(config_dir, hc_bin, reconnect_initial, log).await
+}
+
+async fn start_host_daemon_with_log(
+    config_dir: PathBuf,
+    hc_bin: PathBuf,
+    reconnect_initial: Duration,
+    log: LogConfig,
+) -> TestResult<RunningHostDaemon> {
     let socket_path = config_dir.join("daemon.sock");
     let config = HostDaemonConfig {
         config_dir,
         socket_path,
+        log,
         connect_timeout: Duration::from_secs(5),
         heartbeat: WsHeartbeatConfig::new(Duration::from_secs(25), Duration::from_secs(15)),
         reconnect_initial,
@@ -238,9 +275,11 @@ async fn start_host_daemon(
 
 fn make_host_cli_config(config_dir: PathBuf) -> HostCliConfig {
     let socket_path = config_dir.join("daemon.sock");
+    let log_path = host_log_path(&config_dir);
     HostCliConfig {
         config_dir,
         socket_path,
+        log_path,
         connect_timeout: Duration::from_secs(5),
         ipc_timeout: Duration::from_secs(5),
         daemon_start_timeout: Duration::from_secs(5),
@@ -249,6 +288,15 @@ fn make_host_cli_config(config_dir: PathBuf) -> HostCliConfig {
 }
 
 fn make_connect_config(config_dir: PathBuf, hc_bin: PathBuf) -> ConnectConfig {
+    let log = test_log_config(connect_log_path(&config_dir), 1024 * 1024, 3);
+    make_connect_config_with_log(config_dir, hc_bin, log)
+}
+
+fn make_connect_config_with_log(
+    config_dir: PathBuf,
+    hc_bin: PathBuf,
+    log: LogConfig,
+) -> ConnectConfig {
     ConnectConfig {
         config_dir,
         hc_bin,
@@ -258,6 +306,7 @@ fn make_connect_config(config_dir: PathBuf, hc_bin: PathBuf) -> ConnectConfig {
         ws_limits: WsLimits::new(128 * 1024, 128 * 1024),
         pair_timeout: Duration::from_secs(5),
         unbind_timeout: Duration::from_secs(2),
+        log,
     }
 }
 
@@ -265,6 +314,17 @@ async fn host_login_json(
     cli_cfg: &HostCliConfig,
     relay_url: &str,
     token: Option<SecretString>,
+    is_tty: bool,
+    prompt_reply: &str,
+) -> Result<(Value, String), herdr_relay_host::error::HostError> {
+    host_login_named_json(cli_cfg, relay_url, token, None, is_tty, prompt_reply).await
+}
+
+async fn host_login_named_json(
+    cli_cfg: &HostCliConfig,
+    relay_url: &str,
+    token: Option<SecretString>,
+    name: Option<&str>,
     is_tty: bool,
     prompt_reply: &str,
 ) -> Result<(Value, String), herdr_relay_host::error::HostError> {
@@ -283,6 +343,7 @@ async fn host_login_json(
         HostLoginArgs {
             relay_url: relay_url.to_owned(),
             access_token: token,
+            name: name.map(str::to_owned),
             json: true,
         },
         io,
@@ -292,6 +353,20 @@ async fn host_login_json(
         .map_err(|err| herdr_relay_host::error::HostError::Daemon(err.to_string()))?;
     let err_str = String::from_utf8_lossy(&stderr).into_owned();
     Ok((parsed, err_str))
+}
+
+async fn host_rename_json(cli_cfg: &HostCliConfig, new_name: &str) -> TestResult<Value> {
+    let mut out = Vec::new();
+    run_host_rename_to(
+        cli_cfg,
+        HostRenameArgs {
+            name: new_name.to_owned(),
+            json: true,
+        },
+        &mut out,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&out)?)
 }
 
 fn extract_pairing_string(login_json: &Value) -> TestResult<String> {

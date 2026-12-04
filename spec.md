@@ -105,9 +105,9 @@
 
 1. **挑战-应答注册**：
    - Relay 接受连接后下发：`{ "type": "challenge", "nonce": "<32-byte-b64url>" }`。
-   - Host 回复：`{ "type": "register", "access_token": "...", "host_id": "h_...", "host_auth_pk": "<32-byte-b64url>", "sig": "<ed25519-sig-b64url>" }`。
+   - Host 回复：`{ "type": "register", "access_token": "...", "host_id": "h_...", "host_auth_pk": "<32-byte-b64url>", "sig": "<ed25519-sig-b64url>", "host_name": "devbox" }`（`host_name` 为可选字段，Host 上报当前有效主机名）。
    - 签名原文为：`"herdr-relay-host-v1" || nonce || host_id`。
-   - Relay 校验 `access_token` 有效、`host_id` 与 `host_auth_pk` 推导一致且签名通过；若同一 `host_id` 已有旧 Control WS，**替换旧 Control WS 但不中断已建立的数据面 Stream WS**。
+   - Relay 校验 `access_token` 有效、`host_id` 与 `host_auth_pk` 推导一致且签名通过；若 `host_name` 合法且与已存值不同则更新并持久化至 `state.json`；若同一 `host_id` 已有旧 Control WS，**替换旧 Control WS 但不中断已建立的数据面 Stream WS**。
    - Relay 回复：`{ "type": "registered" }`。
 2. **重连状态对账（Offline Revocation Sync）**：
    - 注册成功后，Host 立即发送：`{ "type": "reconcile", "active_client_ids": ["c_...", ...] }`。
@@ -116,6 +116,7 @@
    - `issue_code`（Host → Relay）：`{ "type": "issue_code" }` → Relay 返回 `{ "type": "code_issued", "code": "...", "code_hash": "<64-hex>", "exp": 1796380000 }`。
    - `open_stream`（Relay → Host）：`{ "type": "open_stream", "stream_id": "<128-bit-hex>", "host_stream_token": "<128-bit-b64url>", "kind": "pair" | "data", "client_id": "c_...", "code_hash": "<仅 pair 时>" }`。
    - `pair_commit`（Host → Relay）：`{ "type": "pair_commit", "client_id": "c_..." }`，通知 Relay 将该临时配对记录持久化。
+   - `rename_host`（Host → Relay）：`{ "type": "rename_host", "host_name": "<NEW_NAME>" }`，用于 Host 在线重命名后实时同步 Relay `state.json` 中的 `host_name`（离线重命名则在下次 `register` 时同步）。
    - `revoke_client`（Host → Relay）：`{ "type": "revoke_client", "client_id": "c_..." }`，通知 Relay 立即删除凭证并关闭对应活跃流。
    - `revoke_all_codes`（Host → Relay）：`{ "type": "revoke_all_codes" }`，作废该 Host 下所有未使用的配对码。
 
@@ -182,20 +183,20 @@ Controller                          Relay (Untrusted)                       Host
 
 ## 5. 纯外挂模式与 `herdr-core` 集成规范
 
-### 5.1 本地文件与凭证存储（`$XDG_CONFIG_HOME/herdr-relay/`）
+### 5.1 本地文件、凭证与日志存储
 
-Linux / macOS 默认配置目录为 `${XDG_CONFIG_HOME:-~/.config}/herdr-relay/`，Windows 为 `%APPDATA%\herdr-relay\`。目录权限严格设为 `0700`，所有 JSON 凭证文件权限设为 `0600` 并通过临时文件 `rename` 原子写入：
+Linux / macOS 默认配置目录为 `${XDG_CONFIG_HOME:-~/.config}/herdr-relay/`。目录权限严格设为 `0700`，所有 JSON 凭证文件权限设为 `0600` 并通过临时文件 `rename` 原子写入：
 
 ```text
 $XDG_CONFIG_HOME/herdr-relay/
-├── host.json                   # Host 身份密钥 (host_auth_sk/pk, host_noise_sk/pk)
+├── host.json                   # Host 身份密钥 (host_auth_sk/pk, host_noise_sk/pk) 与可选持久化 host_name
 ├── relays.json                 # Host 已登录的 Relay 池（以 relay_url 为键）及已授权 clients 列表
 ├── daemon.sock                 # Host daemon 本地 IPC socket (macOS 回退路径；Linux 优先 $XDG_RUNTIME_DIR/herdr-relay/daemon.sock)
 └── bindings/
     └── <binding_id>.json       # Controller 侧单台被控机凭证 (relay_url, relay_fp, host_id, hpk, client_id, csk, reconnect_token)
 ```
 
-Relay 服务端默认状态目录为 `${XDG_STATE_HOME:-~/.local/state}/herdr-relay/`（目录 `0700`，文件 `0600`）：
+默认状态与日志目录为 `${XDG_STATE_HOME:-~/.local/state}/herdr-relay/`（可通过 `HERDR_RELAY_STATE_DIR` 覆盖，目录 `0700`，文件 `0600`）：
 
 ```text
 $XDG_STATE_HOME/herdr-relay/
@@ -203,7 +204,11 @@ $XDG_STATE_HOME/herdr-relay/
 │   ├── cert.pem                # 自签名证书
 │   └── key.pem                 # 自签名私钥 (0600)
 ├── access_token                # 固定 Host 注册密钥 (0600)
-└── state.json                  # 持久化绑定表：host_id -> host_auth_pk，(host_id, client_id) -> token_hash
+├── state.json                  # 持久化绑定表：host_id -> (host_auth_pk, host_name)，(host_id, client_id) -> token_hash
+└── logs/                       # 结构化按大小滚动日志目录 (0700；单文件上限 10 MiB，保留 5 份 .1-.5，零密钥输出)
+    ├── relay.log               # 中继服务端日志 (0600；服务模式设置 HERDR_RELAY_LOG_NO_STDERR=1 避免重复输出)
+    ├── host.log                # Host 守护进程日志 (0600)
+    └── connect.log             # Controller 日志 (0600；全程不输出到 stdout/stderr，避免污染 hc stdio)
 ```
 
 ### 5.2 控制端接入（`--via` 无密钥泄露桥接）
@@ -216,7 +221,7 @@ $XDG_STATE_HOME/herdr-relay/
 - **命令行零密钥泄露**：`--via` 参数与进程列表中仅出现 `binding_id`，不包含 `reconnect_token` 或私钥。
 - **`--via` 尾随参数兼容**：`herdr-relay connect dial <BINDING_ID> [REMOTE_CMD]` 接收 `herdr-core` 追加的远端命令（覆盖 `hc connect`、版本探测、`hc machine update` 安装脚本等），通过 E2EE `OPEN` 帧发送给 Host，并将本进程 `stdin`/`stdout`/`stderr` 与退出码透明桥接至远端。
 - **精准触发 `needs_login` 状态**：对照 `herdr-core`（`machines.rs` 的 `wants_login` 逻辑），当 `herdr-relay connect dial` 收到 `client_revoked` 或 E2EE 认证失败时，**必须向 `stderr` 输出包含 `Permission denied (publickey)` 的错误行**（例如 `Permission denied (publickey): client revoked; re-pair with herdr-relay connect add --replace`）并以退出码 **`255`** 退出。这可使 `herdr-core` 立即将机器状态置为 `needs_login`（切入 2m / 5m / 10m 慢速退避）并跳过多余的 Windows 重试探测。
-- **原地重配对（`--replace`）**：因 `herdr-core` 禁止重复添加同一远端 `core.id`（会报 `already_added`），执行 `herdr-relay connect add --replace --name <NAME> <NEW_PAIRING_STRING>` 时，若该机器已绑定至本工具，直接原子覆写原有 `bindings/<binding_id>.json` 中的新凭证，随后在交互终端调用 `hc machine login <NAME>`（非交互环境则先 `hc machine rm` 再 `hc machine add`）触发立即重连，无需删除重建机器配置。
+- **原地重配对（`--replace`）与客户端改名兼容**：因 `herdr-core` 禁止重复添加同一远端 `core.id`（会报 `already_added`），执行 `herdr-relay connect add --replace --name <NAME> <NEW_PAIRING_STRING>` 时，若该机器已绑定至本工具，直接原子覆写原有 `bindings/<binding_id>.json` 中的新凭证，随后在交互终端调用 `hc machine login <NAME>`（非交互环境则先 `hc machine rm` 再 `hc machine add`）触发立即重连，无需删除重建机器配置。此外，`connect status`、`connect rm` 与 `connect add --replace` 均从 `hc machine ls` 的 `--via` 目标解析 `binding_id` 进行匹配，确保用户执行 `hc machine rename <OLD> <NEW>` 后仍正确关联原绑定而不出现 `detached` 或孤立文件。
 
 ### 5.3 被控端接入与保活
 
@@ -227,24 +232,29 @@ $XDG_STATE_HOME/herdr-relay/
 
 ## 6. CLI 命令规范
 
-命令按三端角色严格隔离为三个顶层入口：
+命令按角色划分为四个顶层入口：
 
 ```text
 herdr-relay
 ├── serve     [--listen <ADDR>] [--token <TOKEN>] [--tls-cert <PATH> --tls-key <PATH>] [--no-tls]
+├── relay
+│   ├── enable  [--listen <ADDR>] [--token <TOKEN>] [--tls-cert <PATH> --tls-key <PATH>] [--no-tls]
+│   ├── status  [--json]
+│   └── disable
 ├── host
-│   ├── login  <RELAY_URL> [--token <TOKEN>] [--json]
-│   ├── status [--json]
-│   ├── revoke [CLIENT_ID] [--relay <RELAY_URL>] [--codes] [--all]
+│   ├── login   <RELAY_URL> [--token <TOKEN>] [--name <NAME>] [--json]
+│   ├── rename  <NEW_NAME> [--json]
+│   ├── status  [--json]
+│   ├── revoke  [CLIENT_ID] [--relay <RELAY_URL>] [--codes] [--all]
 │   └── daemon
 └── connect
-    ├── add    <PAIRING_STRING> [--name <NAME>] [--replace] [--json]
-    ├── status [--json]
-    ├── rm     <NAME>
-    └── dial   <BINDING_ID> [REMOTE_CMD]      # 内部命令（隐藏），供 hc --via 调用
+    ├── add     <PAIRING_STRING> [--name <NAME>] [--replace] [--json]
+    ├── status  [--json]
+    ├── rm      <NAME>
+    └── dial    <BINDING_ID> [REMOTE_CMD]      # 内部命令（隐藏），供 hc --via 调用
 ```
 
-### 6.1 中继服务端：`herdr-relay serve`
+### 6.1 中继服务端：`herdr-relay serve` 与 `herdr-relay relay`
 
 ```text
 Usage: herdr-relay serve [OPTIONS]
@@ -262,30 +272,41 @@ Options:
 $ herdr-relay serve
 TLS SPKI SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 Host AccessToken: <saved at ~/.local/state/herdr-relay/access_token>
+Log file: ~/.local/state/herdr-relay/logs/relay.log
 Listening on wss://0.0.0.0:8787
+```
+
+#### `herdr-relay relay enable | status | disable`
+管理中继持久化系统服务（Linux `systemd` 系统/用户服务 `herdr-relay.service`；macOS `launchd` LaunchAgent/LaunchDaemon `dev.herdr.relay`；其他不支持的系统明确报错退出）。`relay enable` 接受与 `serve` 相同的监听/TLS/Token 参数，但 `access_token` 仅以 `0600` 写入 `<state_dir>/access_token`（绝不出现在 unit/plist 或命令行中），并设置 `HERDR_RELAY_STATE_DIR` 与 `HERDR_RELAY_LOG_NO_STDERR=1`。
+
+```text
+Usage: herdr-relay relay enable [OPTIONS]   # 选项同 serve
+       herdr-relay relay status [--json]
+       herdr-relay relay disable
 ```
 
 ### 6.2 被控端：`herdr-relay host`
 
 #### `herdr-relay host login <RELAY_URL>`
-若本地 `herdr-relay host daemon` 未运行，自动拉起后台进程。连接池以 `<RELAY_URL>` 为主键：首次连接注册新 Control WS；若已存在则直接复用连接增发新的一次性配对字符串，不中断已有 Client。
+若本地 `herdr-relay host daemon` 未运行，自动拉起后台进程。连接池以 `<RELAY_URL>` 为主键：首次连接注册新 Control WS；若已存在则直接复用连接增发新的一次性配对字符串，不中断已有 Client。传入 `--name <NAME>` 时校验合法机器名、持久化写入 `host.json` 并同步到所有已连接 Relay。
 
 ```text
 Usage: herdr-relay host login [OPTIONS] <RELAY_URL>
 
 Options:
       --token <TOKEN>     Relay AccessToken（支持环境变量 HERDR_RELAY_TOKEN；首次登录省略时交互输入，已登录自动复用）
-      --json              输出 JSON 格式配对结果（含 pairing_string、exp、host_id）
+      --name <NAME>       自定义并持久化被控机名称（写入 host.json、同步 Relay 并写入配对字符串）
+      --json              输出 JSON 格式配对结果（含 pairing_string、exp、host_id、host_name）
 ```
 
 **终端输出示例（首次连接自签名 Relay）**：
 ```text
-$ herdr-relay host login wss://203.0.113.10:8787 --token <ACCESS_TOKEN>
+$ herdr-relay host login wss://203.0.113.10:8787 --token <ACCESS_TOKEN> --name devbox
 The authenticity of relay 'wss://203.0.113.10:8787' can't be established.
 TLS SPKI SHA-256 fingerprint: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 Trust this certificate and save fingerprint? [y/N] y
 
-Connected to wss://203.0.113.10:8787 (fingerprint saved)
+Connected to wss://203.0.113.10:8787 as 'devbox' (fingerprint saved)
 One-time pairing token (expires in 10m):
   4K8mN2pQ9xR7v1...<Base62>
 
@@ -293,14 +314,23 @@ Run on your controller:
   herdr-relay connect add 4K8mN2pQ9xR7v1...<Base62>
 ```
 
+#### `herdr-relay host rename <NEW_NAME>`
+原子更新 `host.json` 中的 `host_name`：守护进程在线时向全部已连接 Relay 发送 `rename_host` 并即时生效（新配对的 Controller 自动获得 `<NEW_NAME>`）；守护进程离线时写入本地 `host.json` 并在下次启动 `register` 时同步。已有 Controller 可通过 `hc machine rename <OLD> <NEW>` 更新本地别名。
+
+```text
+Usage: herdr-relay host rename [--json] <NEW_NAME>
+```
+
 #### `herdr-relay host status`
-展示被控机已连接的所有 Relay、TLS 指纹缩略、剩余有效期的待用配对码，以及全部已授权 Client 的实时状态（`connected` 定义为活跃 Stream 数 > 0，否则为 `offline`）。
+展示当前主机名、被控机已连接的所有 Relay、TLS 指纹缩略、剩余有效期的待用配对码、全部已授权 Client 的实时状态（`connected` 定义为活跃 Stream 数 > 0，否则为 `offline`）以及 `host.log` 路径。
 
 ```text
 Usage: herdr-relay host status [--json]
 ```
 
 ```text
+HOST: devbox (h_9f8a...c1d2)
+
 RELAYS
 RELAY                     STATE      TLS PIN          HOST ID        PENDING
 wss://203.0.113.10:8787   connected  9f86d081...0a08  h_9f8a...c1d2  1 (8m left)
@@ -310,6 +340,8 @@ CLIENTS
 CLIENT ID    CLIENT NAME     RELAY                    STATE      STREAMS  SINCE / LAST SEEN
 c_3c4d5e6f   macbook-pro     wss://203.0.113.10:8787  connected  1        2026-12-04 18:10
 c_8a9b0c1d   office-laptop   wss://203.0.113.10:8787  offline    0        last seen 14m ago
+
+Log file: ~/.local/state/herdr-relay/logs/host.log
 ```
 
 #### `herdr-relay host revoke`
@@ -342,7 +374,7 @@ Options:
 ```
 
 #### `herdr-relay connect status`
-汇总 `$XDG_CONFIG_HOME/herdr-relay/bindings/*.json` 与本机 `hc machine ls --json` 状态，展示当前控制端管理的所有中继机器（若用户曾手动执行 `hc machine rm`，对应条目状态显示为 `detached`）。
+汇总 `$XDG_CONFIG_HOME/herdr-relay/bindings/*.json` 与本机 `hc machine ls --json` 状态（按 `--via` 中的 `binding_id` 匹配，兼容 `hc machine rename`），展示当前控制端管理的所有中继机器与 `connect.log` 路径（若用户曾手动执行 `hc machine rm`，对应条目状态显示为 `detached`）。
 
 ```text
 Usage: herdr-relay connect status [--json]
@@ -352,6 +384,8 @@ Usage: herdr-relay connect status [--json]
 NAME         STATE        RELAY                    TLS PIN          CLIENT ID    BINDING
 devbox       connected    wss://203.0.113.10:8787  9f86d081...0a08  c_3c4d5e6f   b_1a2b3c4d
 gpu-server   needs_login  wss://10.20.0.5:8787     4b227777...e3a1  c_9e8f7a6b   b_5e6f7a8b
+
+Log file: ~/.local/state/herdr-relay/logs/connect.log
 ```
 
 #### `herdr-relay connect rm <NAME>`

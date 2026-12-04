@@ -56,6 +56,11 @@ pub fn build_via_target(self_exe: &Path, binding_id: &BindingId) -> String {
     format!("\"{}\" connect dial {binding_id}", self_exe.display())
 }
 
+pub fn extract_binding_id_from_via_target(target: &str) -> Option<BindingId> {
+    let (_, tail) = target.rsplit_once(" connect dial ")?;
+    BindingId::parse(tail.trim()).ok()
+}
+
 fn parse_error_envelope(bytes: &[u8]) -> Option<HcErrorEnvelope> {
     let text = std::str::from_utf8(bytes).ok()?.trim();
     if text.is_empty() {

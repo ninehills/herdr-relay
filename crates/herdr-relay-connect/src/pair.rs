@@ -6,7 +6,7 @@ use herdr_relay_core::crypto::{NoiseSession, PairInitiator, PairMsg1, generate_n
 use herdr_relay_core::error::{CoreError, ErrorCode};
 use herdr_relay_core::protocol::{PATH_PAIR, PairClientMsg, PairServerMsg, SubFrame};
 use herdr_relay_core::storage::{
-    BindingFile, STORAGE_VERSION, ensure_dir_0700, find_binding_by_name, now_unix,
+    BindingFile, STORAGE_VERSION, binding_path, ensure_dir_0700, find_binding_by_name, now_unix,
 };
 use herdr_relay_core::tls::install_crypto_provider;
 use herdr_relay_core::types::{
@@ -18,9 +18,12 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::ConnectConfig;
+use crate::config::{ConnectConfig, log_info, log_warn};
 use crate::error::{ConnectError, parse_error_code};
-use crate::hc::{build_via_target, hc_machine_add, hc_machine_login, hc_machine_ls, hc_machine_rm};
+use crate::hc::{
+    build_via_target, extract_binding_id_from_via_target, hc_machine_add, hc_machine_login,
+    hc_machine_ls, hc_machine_rm,
+};
 
 const MAX_PAIR_COMMIT_WAIT: Duration = Duration::from_secs(5);
 
@@ -73,20 +76,34 @@ fn resolve_machine_name(
     Ok(normalize_machine_name(payload_host))
 }
 
-fn resolve_binding_id(
+async fn find_binding_id_via_hc(config: &ConnectConfig, machine_name: &str) -> Option<BindingId> {
+    let machines = hc_machine_ls(&config.hc_bin).await.ok()?;
+    let machine = machines
+        .into_iter()
+        .find(|item| item.via && item.name == machine_name)?;
+    let binding_id = extract_binding_id_from_via_target(&machine.target)?;
+    binding_path(&config.config_dir, &binding_id)
+        .exists()
+        .then_some(binding_id)
+}
+
+async fn resolve_binding_id(
     config: &ConnectConfig,
     machine_name: &str,
     replace: bool,
 ) -> Result<(BindingId, bool), ConnectError> {
-    let existing = find_binding_by_name(&config.config_dir, machine_name)?;
-    if let Some(binding) = existing {
+    let existing_id = match find_binding_by_name(&config.config_dir, machine_name)? {
+        Some(binding) => Some(binding.binding_id),
+        None => find_binding_id_via_hc(config, machine_name).await,
+    };
+    if let Some(binding_id) = existing_id {
         if !replace {
             return Err(ConnectError::MachineAlreadyBound {
                 name: machine_name.to_owned(),
-                binding_id: binding.binding_id,
+                binding_id,
             });
         }
-        return Ok((binding.binding_id, true));
+        return Ok((binding_id, true));
     }
     Ok((BindingId::generate()?, false))
 }
@@ -221,30 +238,22 @@ async fn sync_hc_machine(
     hc_machine_add(&config.hc_bin, machine_name, &via_target).await
 }
 
-pub async fn pair_machine(
+async fn execute_pair(
     config: &ConnectConfig,
-    pairing_string: &str,
+    payload: &PairingPayload,
+    machine_name: &str,
     options: &PairOptions,
 ) -> Result<PairResult, ConnectError> {
-    install_crypto_provider();
-    let payload = decode_pairing(pairing_string)?;
-    if now_unix() > payload.exp {
-        return Err(ConnectError::remote(
-            ErrorCode::CodeExpired,
-            "pairing string has expired",
-        ));
-    }
+    let (binding_id, reused_existing) =
+        resolve_binding_id(config, machine_name, options.replace).await?;
 
-    let machine_name = resolve_machine_name(&payload.host, options.name.as_deref())?;
-    let (binding_id, reused_existing) = resolve_binding_id(config, &machine_name, options.replace)?;
-
-    let exchange = complete_pair_exchange(config, &payload).await?;
+    let exchange = complete_pair_exchange(config, payload).await?;
 
     ensure_dir_0700(&config.config_dir)?;
     let binding = BindingFile {
         v: STORAGE_VERSION,
         binding_id: binding_id.clone(),
-        machine_name: machine_name.clone(),
+        machine_name: machine_name.to_owned(),
         host_name: exchange.host_name.clone(),
         relay_url: payload.url.clone(),
         relay_fp: payload.fp,
@@ -257,15 +266,99 @@ pub async fn pair_machine(
     };
     binding.save(&config.config_dir)?;
 
-    sync_hc_machine(config, &machine_name, &binding_id, reused_existing, options).await?;
+    sync_hc_machine(config, machine_name, &binding_id, reused_existing, options).await?;
 
     Ok(PairResult {
         binding_id,
-        machine_name,
+        machine_name: machine_name.to_owned(),
         host_name: exchange.host_name,
         host_id: exchange.host_id,
         client_id: exchange.client_id,
-        relay_url: payload.url,
+        relay_url: payload.url.clone(),
         relay_fp: payload.fp,
     })
+}
+
+fn decode_and_validate_payload(
+    pairing_string: &str,
+    options: &PairOptions,
+) -> Result<(PairingPayload, String), (String, String, ConnectError)> {
+    let fallback_name = options.name.as_deref().unwrap_or("unknown").to_owned();
+    let payload = decode_pairing(pairing_string)
+        .map_err(|err| ("unknown".to_owned(), fallback_name.clone(), err.into()))?;
+    let relay = payload.url.as_str().to_owned();
+    if now_unix() > payload.exp {
+        let err = ConnectError::remote(ErrorCode::CodeExpired, "pairing string has expired");
+        let name = options
+            .name
+            .clone()
+            .unwrap_or_else(|| normalize_machine_name(&payload.host));
+        return Err((relay, name, err));
+    }
+    let machine_name = resolve_machine_name(&payload.host, options.name.as_deref())
+        .map_err(|err| (relay, fallback_name, err))?;
+    Ok((payload, machine_name))
+}
+
+pub async fn pair_machine(
+    config: &ConnectConfig,
+    pairing_string: &str,
+    options: &PairOptions,
+) -> Result<PairResult, ConnectError> {
+    install_crypto_provider();
+    let logger = config.open_logger();
+    let (payload, machine_name) = match decode_and_validate_payload(pairing_string, options) {
+        Ok(validated) => validated,
+        Err((relay, name, err)) => {
+            log_warn(
+                logger.as_ref(),
+                "connect.pair",
+                "pair_failed",
+                &[("relay", &relay), ("machine_name", &name), ("err", &err)],
+            );
+            return Err(err);
+        }
+    };
+
+    log_info(
+        logger.as_ref(),
+        "connect.pair",
+        "pair_started",
+        &[
+            ("relay", &payload.url),
+            ("machine_name", &machine_name),
+            ("replace", &options.replace),
+        ],
+    );
+
+    match execute_pair(config, &payload, &machine_name, options).await {
+        Ok(result) => {
+            log_info(
+                logger.as_ref(),
+                "connect.pair",
+                "pair_succeeded",
+                &[
+                    ("relay", &result.relay_url),
+                    ("machine_name", &result.machine_name),
+                    ("binding_id", &result.binding_id),
+                    ("host_id", &result.host_id),
+                    ("client_id", &result.client_id),
+                ],
+            );
+            Ok(result)
+        }
+        Err(err) => {
+            log_warn(
+                logger.as_ref(),
+                "connect.pair",
+                "pair_failed",
+                &[
+                    ("relay", &payload.url),
+                    ("machine_name", &machine_name),
+                    ("err", &err),
+                ],
+            );
+            Err(err)
+        }
+    }
 }

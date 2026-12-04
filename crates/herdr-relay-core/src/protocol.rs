@@ -10,6 +10,11 @@ pub const PATH_CLIENT_STREAM: &str = "/v1/client/stream";
 pub const PATH_HOST_STREAM_PREFIX: &str = "/v1/host/stream/";
 
 pub const MAX_SUBFRAME_PLAINTEXT: usize = 32 * 1024;
+pub const MAX_WIRE_HOST_NAME_LEN: usize = 128;
+
+pub fn is_valid_wire_host_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_WIRE_HOST_NAME_LEN && !s.chars().any(char::is_control)
+}
 
 const SUB_OPEN: u8 = 0x01;
 const SUB_STDIN: u8 = 0x02;
@@ -69,6 +74,11 @@ pub enum HostControlMsg {
         host_id: HostId,
         host_auth_pk: KeyBytes32,
         sig: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
+    },
+    RenameHost {
+        host_name: String,
     },
     Reconcile {
         active_client_ids: Vec<ClientId>,

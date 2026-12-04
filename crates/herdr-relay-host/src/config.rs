@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use herdr_relay_core::types::SecretString;
+use herdr_relay_core::error::CoreError;
+use herdr_relay_core::logging::LogConfig;
+use herdr_relay_core::types::{SecretString, is_valid_machine_name};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 
 use crate::error::HostError;
@@ -10,6 +12,7 @@ use crate::error::HostError;
 pub struct HostDaemonConfig {
     pub config_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub log: LogConfig,
     pub connect_timeout: Duration,
     pub heartbeat: WsHeartbeatConfig,
     pub reconnect_initial: Duration,
@@ -22,6 +25,11 @@ pub struct HostDaemonConfig {
 
 impl HostDaemonConfig {
     pub fn validate(&self) -> Result<(), HostError> {
+        if self.log.max_bytes == 0 {
+            return Err(HostError::InvalidConfig(
+                "log max_bytes must be non-zero".to_owned(),
+            ));
+        }
         if self.connect_timeout.is_zero() {
             return Err(HostError::InvalidConfig(
                 "connect_timeout must be non-zero".to_owned(),
@@ -55,6 +63,7 @@ impl HostDaemonConfig {
 pub struct HostCliConfig {
     pub config_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub log_path: PathBuf,
     pub connect_timeout: Duration,
     pub ipc_timeout: Duration,
     pub daemon_start_timeout: Duration,
@@ -79,6 +88,13 @@ impl HostCliConfig {
 pub struct HostLoginArgs {
     pub relay_url: String,
     pub access_token: Option<SecretString>,
+    pub name: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostRenameArgs {
+    pub name: String,
     pub json: bool,
 }
 
@@ -102,4 +118,13 @@ pub fn local_hostname() -> String {
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "host".to_owned())
+}
+
+pub(crate) fn validate_host_name(name: &str) -> Result<(), HostError> {
+    if !is_valid_machine_name(name) {
+        return Err(HostError::Core(CoreError::InvalidInput(format!(
+            "invalid host name '{name}': expected 1..=32 lowercase alphanumeric, '.', '_', or '-' characters starting with [a-z0-9]"
+        ))));
+    }
+    Ok(())
 }

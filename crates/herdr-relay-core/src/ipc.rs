@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -45,6 +45,11 @@ pub enum HostDaemonRequest {
         #[serde(with = "opt_spki_fingerprint")]
         relay_fp: Option<SpkiFingerprint>,
         access_token: Option<SecretString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
+    },
+    Rename {
+        host_name: String,
     },
     Status,
     RevokeClient {
@@ -73,11 +78,22 @@ pub enum HostDaemonResponse {
         exp: i64,
         host_id: HostId,
         fingerprint_saved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
     },
     StatusOk {
         host_id: HostId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_file: Option<PathBuf>,
         relays: Vec<RelayStatusView>,
         clients: Vec<ClientStatusView>,
+    },
+    RenameOk {
+        host_name: String,
+        previous_name: String,
+        synced_relays: usize,
     },
     RevokeOk {
         revoked_clients: usize,

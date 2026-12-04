@@ -23,7 +23,7 @@ It integrates with unmodified `herdr-core` via `hc machine add --via` and suppor
 
 - **Host and Controller**: [`herdr-core`](https://github.com/herdrdev/herdr-core) installed (`hc` and `herdr-core` available in `PATH`; set `HERDR_RELAY_HC_BIN` to specify a custom `hc` binary path).
 - **Build from Source Only**: Rust `1.88+` (Edition 2024).
-- **Platform Support**: Linux and macOS fully support the relay server (`serve`), host (`host`), and controller (`connect`). Windows currently supports `serve` and `connect` (`host daemon` relies on Unix domain socket IPC; Windows Named Pipe IPC is not yet implemented).
+- **Platform Support**: Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) fully support the relay server (`serve`, `relay`), host (`host`), and controller (`connect`). Prebuilt releases target **Linux (`x86_64`, `aarch64`, static `musl`)** and **macOS (`arm64`, `x86_64`)**.
 
 ---
 
@@ -31,9 +31,7 @@ It integrates with unmodified `herdr-core` via `hc machine add --via` and suppor
 
 ### One-Click Install Script (Recommended)
 
-The install scripts download the prebuilt binary from [GitHub Releases](https://github.com/ninehills/herdr-relay/releases) and verify its SHA-256 checksum against `SHA256SUMS.txt`.
-
-**macOS / Linux:**
+The install script downloads the prebuilt binary for **Linux (`x86_64`, `aarch64`, static `musl`)** or **macOS (`arm64`, `x86_64`)** from [GitHub Releases](https://github.com/ninehills/herdr-relay/releases) and verifies its SHA-256 checksum against `SHA256SUMS.txt`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ninehills/herdr-relay/main/install.sh | sh
@@ -43,17 +41,6 @@ Optional environment variables:
 
 - `HERDR_RELAY_VERSION`: install a specific release tag (e.g., `HERDR_RELAY_VERSION=v0.1.0`; defaults to latest).
 - `HERDR_RELAY_INSTALL_DIR`: installation directory (defaults to `~/.local/bin`).
-
-**Windows (PowerShell):**
-
-```powershell
-irm https://raw.githubusercontent.com/ninehills/herdr-relay/main/install.ps1 | iex
-```
-
-Optional environment variables:
-
-- `HERDR_RELAY_VERSION`: install a specific release tag (e.g., `$env:HERDR_RELAY_VERSION = "v0.1.0"`; defaults to latest).
-- `HERDR_RELAY_INSTALL_DIR`: installation directory (defaults to `%LOCALAPPDATA%\Programs\herdr-relay`).
 
 ### Build from Source
 
@@ -67,7 +54,7 @@ cargo install --git https://github.com/ninehills/herdr-relay
 
 ### Local Cross-Compilation
 
-Build macOS (`arm64` / `x86_64`) and statically linked Linux `musl` (`x86_64` / `arm64`) release archives into `dist/` (requires `rustup`, `zig`, and `cargo-zigbuild`):
+Build the 4 release archives — Linux static `musl` (`x86_64` / `aarch64`) and macOS (`arm64` / `x86_64`) — into `dist/` (requires `rustup`, `zig`, and `cargo-zigbuild`):
 
 ```bash
 make setup && make dist
@@ -75,9 +62,9 @@ make setup && make dist
 
 ---
 
-## 2. Start the Relay Server (`serve`)
+## 2. Start the Relay Server (`serve` / `relay`)
 
-Start the relay on a publicly reachable server or shared network node:
+Start the relay in the foreground on a publicly reachable server or shared network node:
 
 ```bash
 herdr-relay serve
@@ -86,12 +73,13 @@ herdr-relay serve
 Default behavior:
 
 - Listens on `0.0.0.0:8787`.
-- On first startup, generates an ECDSA P-256 self-signed certificate (`tls/cert.pem`, `tls/key.pem`, valid for 10 years) and a random `access_token` under `${XDG_STATE_HOME:-~/.local/state}/herdr-relay/`.
-- Logs the full 64-character lowercase hex SPKI SHA-256 fingerprint and the token file path (never prints the plaintext token):
+- On first startup, generates an ECDSA P-256 self-signed certificate (`tls/cert.pem`, `tls/key.pem`, valid for 10 years) and a random `access_token` under `${XDG_STATE_HOME:-~/.local/state}/herdr-relay/` (overrideable via `HERDR_RELAY_STATE_DIR`).
+- Prints the full 64-character lowercase hex SPKI SHA-256 fingerprint, token file path (never the plaintext token), and rotating log file path:
 
 ```text
 TLS SPKI SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 Host AccessToken: <saved at ~/.local/state/herdr-relay/access_token>
+Log file: ~/.local/state/herdr-relay/logs/relay.log
 Listening on wss://0.0.0.0:8787
 ```
 
@@ -117,16 +105,45 @@ herdr-relay serve --listen 0.0.0.0:8787 --tls-cert /path/to/cert.pem --tls-key /
 herdr-relay serve --no-tls --listen 127.0.0.1:8787
 ```
 
+### Persistent Relay Service (`relay`)
+
+Manage the relay server as a persistent OS service with automatic startup and restart:
+
+```bash
+# Install, enable, and start the relay service (accepts the same options as `serve` and `HERDR_RELAY_TOKEN`)
+herdr-relay relay enable
+herdr-relay relay enable --listen 0.0.0.0:8787 --token "<YOUR_TOKEN>"
+herdr-relay relay enable --listen 0.0.0.0:8787 --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+herdr-relay relay enable --no-tls --listen 127.0.0.1:8787
+
+# Inspect service installation, running state, PID, SPKI fingerprint, and log path
+herdr-relay relay status
+herdr-relay relay status --json
+
+# Stop, disable, and remove the service unit / plist
+herdr-relay relay disable
+```
+
+Platform and security details:
+
+- **Linux (`systemd`)**: manages `herdr-relay.service` as a system service (`/etc/systemd/system/`) when run as `root`, or as a user service (`~/.config/systemd/user/`) when non-root (prints a `loginctl enable-linger` hint if linger is not enabled).
+- **macOS (`launchd`)**: manages `dev.herdr.relay` as a LaunchAgent (`~/Library/LaunchAgents/dev.herdr.relay.plist`), or as a LaunchDaemon (`/Library/LaunchDaemons/dev.herdr.relay.plist`) when run as `root`.
+- **Unsupported OS**: exits with an explicit unsupported-platform error.
+- **Credential & log isolation**: the `access_token` is stored only in a `0600` file (`<state_dir>/access_token`), never written into the systemd unit, launchd plist, or process arguments. Service units set `HERDR_RELAY_LOG_NO_STDERR=1` so runtime logs are written only to the rotating `relay.log` without duplicate output.
+
 ---
 
 ## 3. Connect and Pair a Host (`host`)
 
 ### First Login and One-Time Pairing String
 
-Run `host login` on the host machine. Omit `--token` to enter the token interactively without echo, or pass it via `HERDR_RELAY_TOKEN`:
+Run `host login` on the host machine. Omit `--token` to enter the token interactively without echo, or pass it via `HERDR_RELAY_TOKEN`. Pass `--name <NAME>` to set and persist a custom host name in `host.json` (defaults to the OS hostname if unset):
 
 ```bash
 herdr-relay host login wss://<RELAY_HOST>:8787
+
+# Optional: set a custom host name (persisted in host.json, registered on the relay, and embedded in the pairing string)
+herdr-relay host login wss://<RELAY_HOST>:8787 --name devbox
 ```
 
 For scripts or automation, you may also pass the token via environment variable or `--token`:
@@ -144,7 +161,7 @@ The authenticity of relay 'wss://203.0.113.10:8787' can't be established.
 TLS SPKI SHA-256 fingerprint: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 Trust this certificate and save fingerprint? [y/N] y
 
-Connected to wss://203.0.113.10:8787 (fingerprint saved)
+Connected to wss://203.0.113.10:8787 as 'devbox' (fingerprint saved)
 One-time pairing token (expires in 10m):
   4K8mN2pQ9xR7v1...<Base62>
 
@@ -154,9 +171,9 @@ Run on your controller:
 
 Once confirmed, `host login`:
 
-1. Pins the relay fingerprint in `relays.json` (any subsequent certificate mismatch immediately blocks the connection).
+1. Pins the relay fingerprint in `relays.json` (any subsequent certificate mismatch immediately blocks the connection) and persists `--name` in `host.json` if provided.
 2. Starts `herdr-relay host daemon` in the background to maintain the persistent control connection.
-3. Issues a one-time Base62 pairing string (10-minute TTL, single-use; pass `--json` for JSON output).
+3. Issues a one-time Base62 pairing string containing the host name (10-minute TTL, single-use; pass `--json` for JSON output).
 
 ### Issue Additional Pairing Strings / Connect Multiple Relays
 
@@ -168,6 +185,24 @@ Once confirmed, `host login`:
 
 - **Connect to multiple relays concurrently**: run `herdr-relay host login wss://<RELAY_2>:8787` for each additional relay.
 
+### Rename a Host (`host rename`)
+
+Change the host's persisted name at any time (works both when `host daemon` is running and when offline):
+
+```bash
+herdr-relay host rename prodbox
+herdr-relay host rename prodbox --json
+```
+
+- Updates `host.json` atomically and synchronizes the new name to all connected relays (when offline, syncs automatically on the next daemon start), so newly paired controllers automatically receive `prodbox` as the default machine name.
+- Existing controllers keep their current local `hc` machine alias and can update it without re-pairing:
+
+  ```bash
+  hc machine rename devbox prodbox
+  ```
+
+  `herdr-relay connect status`, `herdr-relay connect rm`, and `herdr-relay connect add --replace` track machines via `binding_id`, so local `hc machine rename` updates are reflected automatically without causing `detached` entries or orphaned bindings.
+
 ### Inspect Host Status
 
 ```bash
@@ -175,7 +210,7 @@ herdr-relay host status
 herdr-relay host status --json
 ```
 
-Displays the connected relay pool, abbreviated TLS fingerprints, pending pairing code counts, and all authorized controllers with their `CLIENT ID`, connection state, and active stream count.
+Displays the current host name and ID, connected relay pool, abbreviated TLS fingerprints, pending pairing code counts, all authorized controllers (`CLIENT ID`, connection state, active stream count), and the `host.log` path.
 
 ### Run as a Persistent Service (`host daemon`)
 
@@ -247,7 +282,7 @@ herdr-relay connect status
 herdr-relay connect status --json
 ```
 
-Combines local binding credentials with `hc machine ls` state. If a machine was manually removed with `hc machine rm`, its status is reported as `detached`.
+Combines local binding credentials with `hc machine ls` state (matched by `binding_id`, so machines renamed with `hc machine rename` retain their live name and state) and prints the `connect.log` path. If a machine was manually removed with `hc machine rm`, its status is reported as `detached`.
 
 ---
 
@@ -292,21 +327,39 @@ Deletes the local binding file, runs `hc machine rm devbox`, and notifies the re
 
 ---
 
-## 6. Security Boundaries and Local File Permissions
+## 6. Logging, Security Boundaries, and Local File Permissions
+
+### Logging and Rotation
+
+All three roles write structured, size-rotated log files under `${XDG_STATE_HOME:-~/.local/state}/herdr-relay/logs/` (overrideable via `HERDR_RELAY_STATE_DIR`):
+
+- `relay.log`: relay server lifecycle, TLS certificate events, control connections, pairing, stream bridge statistics (`bytes_c2h`, `bytes_h2c`, `duration_ms`), and revocations.
+- `host.log`: host daemon lifecycle, relay control connections, pairing, and remote session lifecycle.
+- `connect.log`: controller pairing, `connect dial` connection statistics, and binding removals.
+
+Permissions, rotation, and stdio behavior:
+
+- `logs/` is created with mode `0700` and all active and rotated log files use mode `0600`.
+- Each log file rotates at `10 MiB` and retains up to `5` backups (`.1`–`.5`).
+- Secrets (`access_token`, `code`, `psk`, `reconnect_token`, `csk`, and private keys) are never written to logs.
+- Foreground `serve` and `host daemon` print log lines to `stderr` in addition to writing to disk; service mode (`relay enable`) sets `HERDR_RELAY_LOG_NO_STDERR=1` to avoid duplicate output.
+- `connect` (`add`, `status`, `rm`, `dial`) writes only to `connect.log` and never pollutes `hc` `stdout`/`stderr`.
+- Exact `Log file:` paths are shown in the `serve` startup banner, `relay status`, `host status`, and `connect status`.
 
 ### Local Credential and State Directories
 
-On Unix systems, all configuration and state directories use mode `0700`, and keys, credentials, private keys, and IPC sockets are written atomically with mode `0600`:
+All configuration, state, and log directories use mode `0700`, and keys, credentials, private keys, log files, and IPC sockets are written with mode `0600` (credentials use atomic rename):
 
-- **Host & Controller config directory** (`${XDG_CONFIG_HOME:-~/.config}/herdr-relay/`, or `%APPDATA%\herdr-relay\` on Windows):
-  - `host.json`: static host Ed25519 and X25519 keypairs
+- **Host & Controller config directory** (`${XDG_CONFIG_HOME:-~/.config}/herdr-relay/`):
+  - `host.json`: static host Ed25519 and X25519 keypairs and optional persisted `host_name`
   - `relays.json`: pinned relay pool (SPKI fingerprints, `access_token`) and authorized controller public keys (`cpk`)
   - `daemon.sock`: local IPC socket for the host daemon (on Linux, prefers `$XDG_RUNTIME_DIR/herdr-relay/daemon.sock`)
   - `bindings/<binding_id>.json`: per-host controller credentials (`relay_fp`, `hpk`, `csk`, `reconnect_token`)
-- **Relay server state directory** (`${XDG_STATE_HOME:-~/.local/state}/herdr-relay/`, or `%LOCALAPPDATA%\herdr-relay\` on Windows):
+- **State and log directory** (`${XDG_STATE_HOME:-~/.local/state}/herdr-relay/`, or `HERDR_RELAY_STATE_DIR`):
   - `tls/cert.pem`, `tls/key.pem`: auto-generated self-signed certificate and private key
-  - `access_token`: static host registration token
-  - `state.json`: persistent binding table (stores only `host_auth_pk` and SHA-256 hashes of `reconnect_token`)
+  - `access_token`: static host registration token (`0600`)
+  - `state.json`: persistent relay binding table (`host_auth_pk`, `host_name`, and SHA-256 hashes of `reconnect_token`)
+  - `logs/relay.log`, `logs/host.log`, `logs/connect.log`: rotating runtime logs (`0600`)
 
 ### Protocol and Security Specification
 

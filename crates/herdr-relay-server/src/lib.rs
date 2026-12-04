@@ -3,20 +3,23 @@ pub mod control;
 pub mod error;
 pub mod pair;
 pub mod rate_limit;
+pub mod service;
 pub mod state;
 pub mod stream;
 pub mod tls_mgr;
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::{
     PATH_CLIENT_STREAM, PATH_HOST_CONTROL, PATH_HOST_STREAM_PREFIX, PATH_PAIR,
 };
 use herdr_relay_core::tls::install_crypto_provider;
 use herdr_relay_core::types::{RelayUrl, SecretString, SpkiFingerprint};
-use herdr_relay_core::ws::WsTransport;
+use herdr_relay_core::ws::{WsStream, WsTransport};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -26,8 +29,18 @@ use tokio_tungstenite::tungstenite::http::{HeaderMap, StatusCode};
 
 pub use crate::config::{RateLimitConfig, RelayConfig, RelayTlsMode};
 pub use crate::error::ServerError;
+pub use crate::service::{
+    LAUNCHD_DEFAULT_LABEL, PreparedRelayService, RelayServiceConfig, RelayServiceStatus,
+    RelayServiceTarget, SYSTEMD_SERVICE_NAME, ServiceScope, default_service_config,
+    default_service_target, disable_relay_service, enable_relay_service, format_disable_output,
+    format_enable_output, format_service_status, prepare_relay_service_state,
+    query_relay_service_status,
+};
 use crate::state::RelayState;
 pub use crate::tls_mgr::{AccessTokenSource, format_startup_banner};
+
+const MAX_LOGGED_PATH_LEN: usize = 128;
+const MAX_LOGGED_STREAM_ID_LEN: usize = 64;
 
 #[derive(Debug)]
 enum Route {
@@ -44,6 +57,8 @@ pub struct RunningRelay {
     access_token: SecretString,
     token_source: AccessTokenSource,
     tls_enabled: bool,
+    log_path: PathBuf,
+    logger: Logger,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
     gc_task: Option<JoinHandle<()>>,
@@ -52,6 +67,18 @@ pub struct RunningRelay {
 impl RunningRelay {
     pub async fn start(config: RelayConfig) -> Result<Self, ServerError> {
         install_crypto_provider();
+        // Open rotating log early so startup failures under systemd/launchd are recorded in relay.log.
+        let logger = Logger::open(config.log.clone())?;
+        match Self::start_with_logger(config, logger.clone()).await {
+            Ok(relay) => Ok(relay),
+            Err(err) => {
+                logger.error("relay.server", "startup_failed", &[("err", &err)]);
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_with_logger(config: RelayConfig, logger: Logger) -> Result<Self, ServerError> {
         config.validate()?;
 
         let loaded_tls = tls_mgr::prepare_tls(
@@ -59,6 +86,7 @@ impl RunningRelay {
             &config.state_dir,
             config.listen_addr,
             config.cert_renew_before_secs,
+            Some(&logger),
         )?;
         let (access_token, token_source) = tls_mgr::load_or_create_access_token(
             &config.state_dir,
@@ -66,13 +94,13 @@ impl RunningRelay {
         )?;
 
         let listen_addr = config.listen_addr;
+        let log_path = config.log.path.clone();
         let gc_interval = (config.uncommitted_pair_ttl / 2)
             .clamp(Duration::from_millis(50), Duration::from_secs(5));
         let tls_enabled = loaded_tls.acceptor.is_some();
         let spki_fp = loaded_tls.spki_fp;
-        let trust_forwarded_for = matches!(config.tls_mode, RelayTlsMode::NoTls);
 
-        let state = RelayState::load(config, access_token.clone())?;
+        let state = RelayState::load(config, access_token.clone(), logger.clone())?;
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
@@ -86,9 +114,17 @@ impl RunningRelay {
             listener,
             loaded_tls.acceptor,
             state,
-            trust_forwarded_for,
             shutdown_rx,
         ));
+
+        log_server_started(
+            &logger,
+            local_addr,
+            tls_enabled,
+            spki_fp.as_ref(),
+            &token_source,
+            &log_path,
+        );
 
         Ok(Self {
             local_addr,
@@ -96,6 +132,8 @@ impl RunningRelay {
             access_token,
             token_source,
             tls_enabled,
+            log_path,
+            logger,
             shutdown_tx,
             accept_task: Some(accept_task),
             gc_task: Some(gc_task),
@@ -122,6 +160,10 @@ impl RunningRelay {
         self.tls_enabled
     }
 
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+
     pub fn ws_url_string(&self) -> String {
         let scheme = if self.tls_enabled { "wss" } else { "ws" };
         format!("{scheme}://{}", self.local_addr)
@@ -137,10 +179,16 @@ impl RunningRelay {
     }
 
     pub fn startup_banner(&self) -> String {
-        format_startup_banner(self.local_addr, self.spki_fp.as_ref(), &self.token_source)
+        format_startup_banner(
+            self.local_addr,
+            self.spki_fp.as_ref(),
+            &self.token_source,
+            &self.log_path,
+        )
     }
 
     pub async fn shutdown(mut self) {
+        self.logger.info("relay.server", "shutdown_started", &[]);
         let _ = self.shutdown_tx.send_replace(true);
         if let Some(handle) = self.accept_task.take() {
             drop(handle.await);
@@ -148,6 +196,7 @@ impl RunningRelay {
         if let Some(handle) = self.gc_task.take() {
             drop(handle.await);
         }
+        self.logger.info("relay.server", "shutdown_complete", &[]);
     }
 }
 
@@ -161,6 +210,33 @@ impl Drop for RunningRelay {
             handle.abort();
         }
     }
+}
+
+fn log_server_started(
+    logger: &Logger,
+    listen: SocketAddr,
+    tls: bool,
+    spki_fp: Option<&SpkiFingerprint>,
+    token_source: &AccessTokenSource,
+    log_path: &Path,
+) {
+    let spki_str = spki_fp.map_or_else(|| "none".to_owned(), ToString::to_string);
+    let source_str = match token_source {
+        AccessTokenSource::ConfiguredFlagOrEnv => "flag_or_env",
+        AccessTokenSource::SavedFile(_) => "saved_file",
+    };
+    let log_disp = log_path.display();
+    logger.info(
+        "relay.server",
+        "started",
+        &[
+            ("listen", &listen),
+            ("tls", &tls),
+            ("spki_fp", &spki_str),
+            ("token_source", &source_str),
+            ("log_file", &log_disp),
+        ],
+    );
 }
 
 pub async fn run_serve(config: RelayConfig) -> Result<(), ServerError> {
@@ -214,7 +290,6 @@ async fn run_accept_loop(
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
     state: Arc<RelayState>,
-    trust_forwarded_for: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -225,8 +300,14 @@ async fn run_accept_loop(
             _ = shutdown_rx.changed() => break,
             res = listener.accept() => res,
         };
-        let Ok((tcp, peer_addr)) = accepted else {
-            continue;
+        let (tcp, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                state
+                    .logger()
+                    .warn("relay.server", "tcp_accept_error", &[("err", &err)]);
+                continue;
+            }
         };
         let conn_acceptor = acceptor.clone();
         let conn_state = Arc::clone(&state);
@@ -237,11 +318,144 @@ async fn run_accept_loop(
                 peer_addr.ip(),
                 conn_acceptor,
                 conn_state,
-                trust_forwarded_for,
                 conn_shutdown,
             )
             .await;
         });
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+async fn accept_tls_if_enabled(
+    tcp: TcpStream,
+    peer_ip: IpAddr,
+    acceptor: Option<TlsAcceptor>,
+    state: &RelayState,
+) -> Option<WsTransport> {
+    let Some(tls) = acceptor else {
+        return Some(WsTransport::Plain(tcp));
+    };
+    let timeout = state.config().stream_timeout;
+    match tokio::time::timeout(timeout, tls.accept(tcp)).await {
+        Ok(Ok(tls_stream)) => Some(WsTransport::ServerTls(Box::new(tls_stream))),
+        Ok(Err(err)) => {
+            state.logger().warn(
+                "relay.server",
+                "tls_handshake_failed",
+                &[("peer", &peer_ip), ("reason", &err)],
+            );
+            None
+        }
+        Err(_) => {
+            state.logger().warn(
+                "relay.server",
+                "tls_handshake_failed",
+                &[("peer", &peer_ip), ("reason", &"timeout")],
+            );
+            None
+        }
+    }
+}
+
+async fn upgrade_ws_connection(
+    transport: WsTransport,
+    peer_ip: IpAddr,
+    state: &RelayState,
+) -> Option<(WsStream, Route, IpAddr)> {
+    let trust_forwarded_for = matches!(state.config().tls_mode, RelayTlsMode::NoTls);
+    let timeout = state.config().stream_timeout;
+    let ws_cfg = state.config().ws_limits().to_tungstenite_config();
+
+    let mut matched_route = None;
+    let mut rejected_path = None;
+    let mut client_ip = peer_ip;
+
+    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
+        transport,
+        |req: &Request, response: Response| {
+            let path = req.uri().path();
+            if trust_forwarded_for && let Some(forwarded) = extract_forwarded_ip(req.headers()) {
+                client_ip = forwarded;
+            }
+            let Some(route) = parse_route(path) else {
+                rejected_path = Some(truncate_chars(path, MAX_LOGGED_PATH_LEN));
+                let mut resp = ErrorResponse::new(Some("not found".to_owned()));
+                *resp.status_mut() = StatusCode::NOT_FOUND;
+                return Err(resp);
+            };
+            matched_route = Some(route);
+            Ok(response)
+        },
+        Some(ws_cfg),
+    );
+
+    match tokio::time::timeout(timeout, upgrade).await {
+        Ok(Ok(ws)) => matched_route.map(|route| (ws, route, client_ip)),
+        Ok(Err(err)) => {
+            if let Some(path) = rejected_path {
+                state.logger().warn(
+                    "relay.server",
+                    "ws_upgrade_rejected",
+                    &[("peer", &client_ip), ("path", &path), ("status", &404_u16)],
+                );
+            } else {
+                state.logger().warn(
+                    "relay.server",
+                    "ws_upgrade_failed",
+                    &[("peer", &client_ip), ("reason", &err)],
+                );
+            }
+            None
+        }
+        Err(_) => {
+            state.logger().warn(
+                "relay.server",
+                "ws_upgrade_failed",
+                &[("peer", &client_ip), ("reason", &"timeout")],
+            );
+            None
+        }
+    }
+}
+
+fn log_ws_connected(state: &RelayState, peer: IpAddr, route: &Route) {
+    match route {
+        Route::HostControl => {
+            state.logger().info(
+                "relay.server",
+                "ws_connected",
+                &[("peer", &peer), ("route", &"host_control")],
+            );
+        }
+        Route::Pair => {
+            state.logger().info(
+                "relay.server",
+                "ws_connected",
+                &[("peer", &peer), ("route", &"pair")],
+            );
+        }
+        Route::ClientStream => {
+            state.logger().info(
+                "relay.server",
+                "ws_connected",
+                &[("peer", &peer), ("route", &"client_stream")],
+            );
+        }
+        Route::HostStream(raw_id) => {
+            let sid = truncate_chars(raw_id, MAX_LOGGED_STREAM_ID_LEN);
+            state.logger().info(
+                "relay.server",
+                "ws_connected",
+                &[
+                    ("peer", &peer),
+                    ("route", &"host_stream"),
+                    ("stream_id", &sid),
+                ],
+            );
+        }
     }
 }
 
@@ -250,49 +464,17 @@ async fn handle_connection(
     peer_ip: IpAddr,
     acceptor: Option<TlsAcceptor>,
     state: Arc<RelayState>,
-    trust_forwarded_for: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     drop(tcp.set_nodelay(true));
-    let timeout = state.config().stream_timeout;
-
-    let transport = match acceptor {
-        Some(tls) => {
-            let Ok(Ok(tls_stream)) = tokio::time::timeout(timeout, tls.accept(tcp)).await else {
-                return;
-            };
-            WsTransport::ServerTls(Box::new(tls_stream))
-        }
-        None => WsTransport::Plain(tcp),
-    };
-
-    let mut matched_route = None;
-    let mut client_ip = peer_ip;
-    let ws_cfg = state.config().ws_limits().to_tungstenite_config();
-
-    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
-        transport,
-        |req: &Request, response: Response| {
-            let Some(route) = parse_route(req.uri().path()) else {
-                let mut resp = ErrorResponse::new(Some("not found".to_owned()));
-                *resp.status_mut() = StatusCode::NOT_FOUND;
-                return Err(resp);
-            };
-            if trust_forwarded_for && let Some(forwarded) = extract_forwarded_ip(req.headers()) {
-                client_ip = forwarded;
-            }
-            matched_route = Some(route);
-            Ok(response)
-        },
-        Some(ws_cfg),
-    );
-
-    let Ok(Ok(ws)) = tokio::time::timeout(timeout, upgrade).await else {
+    let Some(transport) = accept_tls_if_enabled(tcp, peer_ip, acceptor, &state).await else {
         return;
     };
-    let Some(route) = matched_route else {
+    let Some((ws, route, client_ip)) = upgrade_ws_connection(transport, peer_ip, &state).await
+    else {
         return;
     };
+    log_ws_connected(&state, client_ip, &route);
 
     match route {
         Route::HostControl => {
@@ -308,10 +490,16 @@ async fn handle_connection(
             Box::pin(pair::handle_pair(ws, state, client_ip, shutdown_rx)).await;
         }
         Route::ClientStream => {
-            Box::pin(stream::handle_client_stream(ws, state, shutdown_rx)).await;
+            Box::pin(stream::handle_client_stream(
+                ws,
+                state,
+                client_ip,
+                shutdown_rx,
+            ))
+            .await;
         }
         Route::HostStream(stream_id) => {
-            Box::pin(stream::handle_host_stream(ws, state, stream_id)).await;
+            Box::pin(stream::handle_host_stream(ws, state, client_ip, stream_id)).await;
         }
     }
 }

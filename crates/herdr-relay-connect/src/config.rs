@@ -1,6 +1,8 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use herdr_relay_core::logging::{LogConfig, Logger};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -20,4 +22,36 @@ pub struct ConnectConfig {
     pub ws_limits: WsLimits,
     pub pair_timeout: Duration,
     pub unbind_timeout: Duration,
+    pub log: LogConfig,
+}
+
+impl ConnectConfig {
+    pub(crate) fn open_logger(&self) -> Option<Logger> {
+        // Connect commands must never mirror logs to stderr so hc stdio stays clean.
+        let mut cfg = self.log.clone();
+        cfg.mirror_stderr = false;
+        Logger::open(cfg).ok()
+    }
+}
+
+pub(crate) fn log_info(
+    logger: Option<&Logger>,
+    target: &str,
+    event: &str,
+    fields: &[(&str, &dyn fmt::Display)],
+) {
+    if let Some(log) = logger {
+        log.info(target, event, fields);
+    }
+}
+
+pub(crate) fn log_warn(
+    logger: Option<&Logger>,
+    target: &str,
+    event: &str,
+    fields: &[(&str, &dyn fmt::Display)],
+) {
+    if let Some(log) = logger {
+        log.warn(target, event, fields);
+    }
 }

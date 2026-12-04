@@ -1,7 +1,8 @@
+use std::fmt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -38,9 +39,13 @@ pub(crate) async fn handle_data_stream(args: DataStreamArgs) {
     let timeout = args.pool.config().connect_timeout;
     let close_timeout = close_grace_timeout(args.pool.config().heartbeat.pong_timeout);
     // Wait for the first decrypted transport frame before spawning any local child process.
-    let Ok(first_frame) = recv_encrypted_subframe(&mut ws, &mut noise, timeout).await else {
-        close_ws_bounded(&mut ws, close_timeout).await;
-        return;
+    let first_frame = match recv_encrypted_subframe(&mut ws, &mut noise, timeout).await {
+        Ok(frame) => frame,
+        Err(err) => {
+            log_session_rejected(&args, &err);
+            close_ws_bounded(&mut ws, close_timeout).await;
+            return;
+        }
     };
     let still_authorized = args
         .pool
@@ -50,6 +55,7 @@ pub(crate) async fn handle_data_stream(args: DataStreamArgs) {
         .flatten()
         .is_some();
     if !still_authorized {
+        log_session_rejected(&args, &"client_revoked");
         close_ws_bounded(&mut ws, close_timeout).await;
         return;
     }
@@ -62,7 +68,7 @@ async fn open_and_authenticate_data_stream(
     let config = args.pool.config();
     let close_timeout = close_grace_timeout(config.heartbeat.pong_timeout);
     let fp = args.relay_handle.relay_fp();
-    let mut ws = connect_host_stream(
+    let mut ws = match connect_host_stream(
         args.relay_handle.relay_url(),
         fp.as_ref(),
         &args.stream_id,
@@ -71,13 +77,20 @@ async fn open_and_authenticate_data_stream(
         config.connect_timeout,
     )
     .await
-    .ok()?;
+    {
+        Ok(ws) => ws,
+        Err(err) => {
+            log_session_rejected(args, &err);
+            return None;
+        }
+    };
 
     let Ok(Some(authorized)) = args
         .pool
         .store()
         .get_client(args.relay_handle.relay_url(), &args.client_id)
     else {
+        log_session_rejected(args, &"client_unauthorized");
         args.relay_handle
             .send_control_nowait(HostControlMsg::RevokeClient {
                 client_id: args.client_id.clone(),
@@ -86,16 +99,28 @@ async fn open_and_authenticate_data_stream(
         return None;
     };
 
-    let Ok(noise) = accept_data_noise(
+    let host_noise_sk = match args.pool.identity().host_noise_sk() {
+        Ok(sk) => sk,
+        Err(err) => {
+            log_session_rejected(args, &err);
+            close_ws_bounded(&mut ws, close_timeout).await;
+            return None;
+        }
+    };
+    let noise = match accept_data_noise(
         &mut ws,
-        &args.pool.identity().host_noise_sk,
+        &host_noise_sk,
         &authorized.cpk,
         config.connect_timeout,
     )
     .await
-    else {
-        close_ws_bounded(&mut ws, close_timeout).await;
-        return None;
+    {
+        Ok(noise) => noise,
+        Err(err) => {
+            log_session_rejected(args, &err);
+            close_ws_bounded(&mut ws, close_timeout).await;
+            return None;
+        }
     };
     Some((ws, noise))
 }
@@ -109,21 +134,15 @@ async fn dispatch_initial_frame(
     let close_timeout = close_grace_timeout(args.pool.config().heartbeat.pong_timeout);
     match first_frame {
         SubFrame::Unbind => {
+            log_client_unbound(args);
             drop(args.pool.revoke_client_fast(&args.client_id));
             close_ws_bounded(&mut ws, close_timeout).await;
         }
         SubFrame::Open { cmd } => {
-            Box::pin(run_process_session(
-                &args.pool,
-                &args.relay_handle,
-                &args.client_id,
-                &cmd,
-                ws,
-                noise,
-            ))
-            .await;
+            Box::pin(run_process_session(args, &cmd, ws, noise)).await;
         }
         _ => {
+            log_session_rejected(args, &"invalid_initial_frame");
             let err_frame = SubFrame::Error {
                 code: "invalid_frame".to_owned(),
                 message: "expected OPEN or UNBIND as initial data frame".to_owned(),
@@ -132,6 +151,31 @@ async fn dispatch_initial_frame(
             close_ws_bounded(&mut ws, close_timeout).await;
         }
     }
+}
+
+fn log_session_rejected(args: &DataStreamArgs, reason: &dyn fmt::Display) {
+    args.pool.logger().warn(
+        "host.session",
+        "session_rejected",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+            ("reason", reason),
+        ],
+    );
+}
+
+fn log_client_unbound(args: &DataStreamArgs) {
+    args.pool.logger().info(
+        "host.session",
+        "client_unbound",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+        ],
+    );
 }
 
 async fn accept_data_noise(
@@ -212,62 +256,46 @@ async fn close_ws_bounded(ws: &mut WsStream, timeout: Duration) {
 }
 
 async fn run_process_session(
-    pool: &Arc<RelayPool>,
-    relay_handle: &Arc<RelayHandle>,
-    client_id: &ClientId,
+    args: &DataStreamArgs,
     cmd: &str,
     mut ws: WsStream,
     mut noise: NoiseSession,
 ) {
-    let (_guard, cancel_rx) = pool
-        .active_streams()
-        .register(relay_handle.relay_url().clone(), client_id.clone());
-    pool.store()
-        .update_client_last_seen(relay_handle.relay_url(), client_id, now_unix());
+    let started_at = Instant::now();
+    let (_guard, cancel_rx) = args.pool.active_streams().register(
+        args.relay_handle.relay_url().clone(),
+        args.client_id.clone(),
+    );
+    args.pool.store().update_client_last_seen(
+        args.relay_handle.relay_url(),
+        &args.client_id,
+        now_unix(),
+    );
 
-    let close_timeout = close_grace_timeout(pool.config().heartbeat.pong_timeout);
-    let mut child = match spawn_remote_command(cmd, &pool.config().hc_bin) {
+    let close_timeout = close_grace_timeout(args.pool.config().heartbeat.pong_timeout);
+    let mut child = match spawn_remote_command(cmd, &args.pool.config().hc_bin) {
         Ok(child) => child,
         Err(err) => {
+            log_spawn_failed(args, &err);
             report_spawn_error(&mut ws, &mut noise, &err, close_timeout).await;
             return;
         }
     };
 
     let Some(stdin) = child.stdin.take() else {
+        log_spawn_failed(args, &"child stdin pipe unavailable");
         terminate_child(&mut child);
         close_ws_bounded(&mut ws, close_timeout).await;
         return;
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    log_session_started(args, cmd);
+
     let (stdin_tx, stdin_task) = spawn_stdin_writer(stdin);
+    let mut io_state = build_io_state(args, &mut ws, &mut noise, child, stdin_tx, cancel_rx);
 
-    let mut io_state = ProcessIoState {
-        pool,
-        client_id,
-        ws: &mut ws,
-        noise: &mut noise,
-        child,
-        stdout,
-        stderr,
-        stdin_tx: Some(stdin_tx),
-        pending_stdin: None,
-        eof_after_pending: false,
-        cancel_rx,
-        heartbeat: HeartbeatState::new(pool.config().heartbeat),
-        control_write_timeout: pool.config().heartbeat.pong_timeout,
-        data_write_timeout: pool
-            .config()
-            .heartbeat
-            .ping_interval
-            .saturating_add(pool.config().heartbeat.pong_timeout),
-        stdout_buf: vec![0_u8; MAX_SUBFRAME_PLAINTEXT],
-        stderr_buf: vec![0_u8; MAX_SUBFRAME_PLAINTEXT],
-        exit_code: None,
-    };
-
-    let exit_code = Box::pin(pump_process_io(&mut io_state)).await;
+    let (exit_code, reason) = Box::pin(pump_process_io(&mut io_state)).await;
+    let bytes_in = io_state.bytes_in;
+    let bytes_out = io_state.bytes_out;
     drop(io_state.stdin_tx.take());
     stdin_task.abort();
     terminate_child(&mut io_state.child);
@@ -278,6 +306,107 @@ async fn run_process_session(
         );
     }
     close_ws_bounded(&mut ws, close_timeout).await;
+    log_session_closed(
+        args,
+        exit_code,
+        bytes_in,
+        bytes_out,
+        started_at.elapsed().as_millis(),
+        reason,
+    );
+}
+
+fn build_io_state<'a>(
+    args: &'a DataStreamArgs,
+    ws: &'a mut WsStream,
+    noise: &'a mut NoiseSession,
+    mut child: Child,
+    stdin_tx: mpsc::Sender<Bytes>,
+    cancel_rx: watch::Receiver<bool>,
+) -> ProcessIoState<'a> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let heartbeat = args.pool.config().heartbeat;
+    ProcessIoState {
+        args,
+        ws,
+        noise,
+        child,
+        stdout,
+        stderr,
+        stdin_tx: Some(stdin_tx),
+        pending_stdin: None,
+        eof_after_pending: false,
+        cancel_rx,
+        heartbeat: HeartbeatState::new(heartbeat),
+        control_write_timeout: heartbeat.pong_timeout,
+        data_write_timeout: heartbeat
+            .ping_interval
+            .saturating_add(heartbeat.pong_timeout),
+        stdout_buf: vec![0_u8; MAX_SUBFRAME_PLAINTEXT],
+        stderr_buf: vec![0_u8; MAX_SUBFRAME_PLAINTEXT],
+        exit_code: None,
+        bytes_in: 0,
+        bytes_out: 0,
+    }
+}
+
+fn log_spawn_failed(args: &DataStreamArgs, err: &dyn fmt::Display) {
+    args.pool.logger().warn(
+        "host.session",
+        "spawn_failed",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+            ("err", err),
+        ],
+    );
+}
+
+fn log_session_started(args: &DataStreamArgs, cmd: &str) {
+    let cmd_kind = if cmd.trim().is_empty() {
+        "hc_connect"
+    } else {
+        "shell"
+    };
+    let cmd_len = cmd.len();
+    args.pool.logger().info(
+        "host.session",
+        "session_started",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+            ("cmd_kind", &cmd_kind),
+            ("cmd_len", &cmd_len),
+        ],
+    );
+}
+
+fn log_session_closed(
+    args: &DataStreamArgs,
+    exit_code: Option<i32>,
+    bytes_in: u64,
+    bytes_out: u64,
+    duration_ms: u128,
+    reason: &'static str,
+) {
+    let exit_str = exit_code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+    args.pool.logger().info(
+        "host.session",
+        "session_closed",
+        &[
+            ("relay", args.relay_handle.relay_url()),
+            ("client_id", &args.client_id),
+            ("stream_id", &args.stream_id),
+            ("exit_code", &exit_str),
+            ("bytes_in", &bytes_in),
+            ("bytes_out", &bytes_out),
+            ("duration_ms", &duration_ms),
+            ("reason", &reason),
+        ],
+    );
 }
 
 async fn report_spawn_error(
@@ -295,8 +424,7 @@ async fn report_spawn_error(
 }
 
 struct ProcessIoState<'a> {
-    pool: &'a Arc<RelayPool>,
-    client_id: &'a ClientId,
+    args: &'a DataStreamArgs,
     ws: &'a mut WsStream,
     noise: &'a mut NoiseSession,
     child: Child,
@@ -312,25 +440,26 @@ struct ProcessIoState<'a> {
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     exit_code: Option<i32>,
+    bytes_in: u64,
+    bytes_out: u64,
 }
 
-async fn pump_process_io(state: &mut ProcessIoState<'_>) -> Option<i32> {
+async fn pump_process_io(state: &mut ProcessIoState<'_>) -> (Option<i32>, &'static str) {
     while state.exit_code.is_none() || state.stdout.is_some() || state.stderr.is_some() {
         if *state.cancel_rx.borrow() {
-            return None;
+            return (None, "cancelled");
         }
-        let step = pump_step(state).await;
-        match step {
+        match pump_step(state).await {
             PumpStep::Continue => {}
-            PumpStep::Abort => return None,
+            PumpStep::Abort(reason) => return (None, reason),
         }
     }
-    state.exit_code
+    (state.exit_code, "process_exited")
 }
 
 enum PumpStep {
     Continue,
-    Abort,
+    Abort(&'static str),
 }
 
 async fn pump_step(state: &mut ProcessIoState<'_>) -> PumpStep {
@@ -342,7 +471,7 @@ async fn pump_step(state: &mut ProcessIoState<'_>) -> PumpStep {
     tokio::select! {
         changed = state.cancel_rx.changed() => {
             if changed.is_err() || *state.cancel_rx.borrow() {
-                return PumpStep::Abort;
+                return PumpStep::Abort("cancelled");
             }
             PumpStep::Continue
         }
@@ -378,10 +507,10 @@ async fn handle_heartbeat(state: &mut ProcessIoState<'_>) -> PumpStep {
             if sent {
                 PumpStep::Continue
             } else {
-                PumpStep::Abort
+                PumpStep::Abort("ping_send_failed")
             }
         }
-        HeartbeatAction::TimedOut => PumpStep::Abort,
+        HeartbeatAction::TimedOut => PumpStep::Abort("heartbeat_timeout"),
     }
 }
 
@@ -403,7 +532,8 @@ async fn handle_stdout_result(
         state.stdout = None;
         return PumpStep::Continue;
     };
-    send_pipe_frame(state, SubFrame::Stdout(chunk)).await
+    let len = u64::try_from(chunk.len()).unwrap_or(0);
+    send_pipe_frame(state, SubFrame::Stdout(chunk), len).await
 }
 
 async fn handle_stderr_result(
@@ -414,7 +544,8 @@ async fn handle_stderr_result(
         state.stderr = None;
         return PumpStep::Continue;
     };
-    send_pipe_frame(state, SubFrame::Stderr(chunk)).await
+    let len = u64::try_from(chunk.len()).unwrap_or(0);
+    send_pipe_frame(state, SubFrame::Stderr(chunk), len).await
 }
 
 fn extract_pipe_chunk(res: &std::io::Result<usize>, buf: &[u8]) -> Option<Bytes> {
@@ -427,12 +558,16 @@ fn extract_pipe_chunk(res: &std::io::Result<usize>, buf: &[u8]) -> Option<Bytes>
     buf.get(..n).map(Bytes::copy_from_slice)
 }
 
-async fn send_pipe_frame(state: &mut ProcessIoState<'_>, frame: SubFrame) -> PumpStep {
+async fn send_pipe_frame(
+    state: &mut ProcessIoState<'_>,
+    frame: SubFrame,
+    payload_bytes: u64,
+) -> PumpStep {
     let Ok(plain) = frame.encode() else {
-        return PumpStep::Abort;
+        return PumpStep::Abort("encode_failed");
     };
     let Ok(cipher) = state.noise.encrypt(&plain) else {
-        return PumpStep::Abort;
+        return PumpStep::Abort("encrypt_failed");
     };
     let sent = send_ws_cancellable(
         state.ws,
@@ -442,9 +577,10 @@ async fn send_pipe_frame(state: &mut ProcessIoState<'_>, frame: SubFrame) -> Pum
     )
     .await;
     if sent {
+        state.bytes_out = state.bytes_out.saturating_add(payload_bytes);
         PumpStep::Continue
     } else {
-        PumpStep::Abort
+        PumpStep::Abort("ws_send_failed")
     }
 }
 
@@ -482,8 +618,10 @@ async fn handle_ws_message(
     state: &mut ProcessIoState<'_>,
     frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) -> PumpStep {
-    let Some(Ok(message)) = frame else {
-        return PumpStep::Abort;
+    let message = match frame {
+        Some(Ok(message)) => message,
+        Some(Err(_)) => return PumpStep::Abort("ws_read_error"),
+        None => return PumpStep::Abort("ws_closed"),
     };
     match message {
         Message::Binary(data) => handle_encrypted_client_frame(state, &data),
@@ -498,26 +636,31 @@ async fn handle_ws_message(
             if sent {
                 PumpStep::Continue
             } else {
-                PumpStep::Abort
+                PumpStep::Abort("pong_send_failed")
             }
         }
         Message::Pong(_) => {
             state.heartbeat.on_pong();
             PumpStep::Continue
         }
-        Message::Close(_) | Message::Text(_) | Message::Frame(_) => PumpStep::Abort,
+        Message::Close(_) => PumpStep::Abort("ws_closed"),
+        Message::Text(_) | Message::Frame(_) => PumpStep::Abort("unexpected_ws_frame"),
     }
 }
 
 fn handle_encrypted_client_frame(state: &mut ProcessIoState<'_>, cipher: &[u8]) -> PumpStep {
     let Ok(plain) = state.noise.decrypt(cipher) else {
-        return PumpStep::Abort;
+        return PumpStep::Abort("decrypt_failed");
     };
     let Ok(subframe) = SubFrame::decode(&plain) else {
-        return PumpStep::Abort;
+        return PumpStep::Abort("invalid_subframe");
     };
     match subframe {
-        SubFrame::Stdin(data) => enqueue_stdin(&mut state.stdin_tx, &mut state.pending_stdin, data),
+        SubFrame::Stdin(data) => {
+            let len = u64::try_from(data.len()).unwrap_or(0);
+            state.bytes_in = state.bytes_in.saturating_add(len);
+            enqueue_stdin(&mut state.stdin_tx, &mut state.pending_stdin, data);
+        }
         SubFrame::EofStdin => {
             if state.pending_stdin.is_some() {
                 state.eof_after_pending = true;
@@ -526,8 +669,9 @@ fn handle_encrypted_client_frame(state: &mut ProcessIoState<'_>, cipher: &[u8]) 
             }
         }
         SubFrame::Unbind => {
-            drop(state.pool.revoke_client_fast(state.client_id));
-            return PumpStep::Abort;
+            log_client_unbound(state.args);
+            drop(state.args.pool.revoke_client_fast(&state.args.client_id));
+            return PumpStep::Abort("client_unbound");
         }
         _ => {}
     }

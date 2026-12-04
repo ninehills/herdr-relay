@@ -16,14 +16,16 @@ use herdr_relay_core::ipc::{
     ClientStatusView, HostDaemonRequest, HostDaemonResponse, RelayStatusView, bind_daemon_listener,
     read_ipc_frame, send_daemon_request, write_ipc_frame,
 };
+use herdr_relay_core::logging::{LogConfig, LogLevel, Logger, env_flag_true};
 use herdr_relay_core::protocol::{
     HostControlMsg, PATH_HOST_CONTROL, ServerControlMsg, SubFrame, chunk_subframes,
+    is_valid_wire_host_name,
 };
 use herdr_relay_core::storage::{
     AuthorizedClient, BindingFile, HostIdentityFile, RelayClientRecord, RelayEntry,
-    RelayHostRecord, RelayStateFile, RelaysFile, STORAGE_VERSION, bindings_dir,
-    find_binding_by_name, host_identity_path, list_bindings, now_unix, relays_path,
-    write_json_atomic_0600,
+    RelayHostRecord, RelayStateFile, RelaysFile, STORAGE_VERSION, bindings_dir, connect_log_path,
+    find_binding_by_name, host_identity_path, host_log_path, list_bindings, logs_dir, now_unix,
+    relay_log_path, relay_state_path, relays_path, write_atomic_0644, write_json_atomic_0600,
 };
 use herdr_relay_core::tls::{
     build_server_tls_config, cert_not_after_unix, generate_self_signed_cert,
@@ -543,6 +545,7 @@ fn storage_relay_state_roundtrip() -> Result<(), CoreError> {
         identity.host_id.clone(),
         RelayHostRecord {
             host_auth_pk: identity.host_auth_pk,
+            host_name: Some("devbox".to_owned()),
             clients: host_clients,
         },
     );
@@ -617,6 +620,8 @@ async fn serve_ipc_once(
         HostDaemonRequest::Ping => HostDaemonResponse::Pong,
         HostDaemonRequest::Status => HostDaemonResponse::StatusOk {
             host_id: host_id.clone(),
+            host_name: Some("devbox".to_owned()),
+            log_file: Some(PathBuf::from("/tmp/host.log")),
             relays: vec![RelayStatusView {
                 relay_url: relay_url.clone(),
                 state: "connected".to_owned(),
@@ -689,9 +694,15 @@ async fn unix_ipc_daemon_socket_roundtrip() -> Result<(), CoreError> {
         status,
         HostDaemonResponse::StatusOk {
             host_id: ref got_host,
+            host_name: ref got_name,
+            log_file: ref got_log,
             ref relays,
             ref clients,
-        } if *got_host == host_id && relays.len() == 1 && clients.len() == 1
+        } if *got_host == host_id
+            && got_name.as_deref() == Some("devbox")
+            && got_log.as_deref() == Some(std::path::Path::new("/tmp/host.log"))
+            && relays.len() == 1
+            && clients.len() == 1
     );
     check(ok_status, "expected StatusOk with 1 relay and 1 client")?;
 
@@ -707,5 +718,475 @@ async fn unix_ipc_daemon_socket_roundtrip() -> Result<(), CoreError> {
     // Socket file now has no active listener; binding again must reclaim the stale socket.
     let listener2 = bind_daemon_listener(&sock_path)?;
     drop(listener2);
+    Ok(())
+}
+
+fn rotated_log_path(base: &std::path::Path, idx: usize) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{idx}"));
+    PathBuf::from(os)
+}
+
+#[test]
+fn logging_rotation_permissions_and_escaping() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let log_dir = logs_dir(dir.path());
+    let log_path = relay_log_path(dir.path());
+
+    let bad_cfg = LogConfig {
+        path: log_path.clone(),
+        max_bytes: 0,
+        max_files: 3,
+        mirror_stderr: false,
+    };
+    check(Logger::open(bad_cfg).is_err(), "max_bytes=0 must fail")?;
+
+    let logger = Logger::open(LogConfig {
+        path: log_path.clone(),
+        max_bytes: 512,
+        max_files: 3,
+        mirror_stderr: false,
+    })?;
+    check(logger.path() == log_path, "logger.path() mismatch")?;
+    #[cfg(unix)]
+    {
+        assert_mode(&log_dir, 0o700)?;
+        assert_mode(&log_path, 0o600)?;
+    }
+
+    for seq in 0..45_u32 {
+        logger.info(
+            "relay.control",
+            "host_event",
+            &[("seq", &seq), ("pad", &"aaaaaaaaaaaaaaaaaaaa")],
+        );
+    }
+
+    for idx in 1..=3 {
+        let rotated = rotated_log_path(&log_path, idx);
+        check(rotated.exists(), &format!("rotated .{idx} must exist"))?;
+        #[cfg(unix)]
+        assert_mode(&rotated, 0o600)?;
+    }
+    check(
+        !rotated_log_path(&log_path, 4).exists(),
+        "rotated .4 must not exist",
+    )?;
+
+    let active_content = fs::read_to_string(&log_path)?;
+    check(
+        active_content.contains("seq=44"),
+        "newest event must be in active log",
+    )?;
+    let mut all_content = active_content;
+    for idx in 1..=3 {
+        all_content.push_str(&fs::read_to_string(rotated_log_path(&log_path, idx))?);
+    }
+    check(
+        !all_content.contains("seq=0 "),
+        "oldest event must be dropped",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn logging_injection_escaping_truncate_and_env_flag() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let log_path = host_log_path(dir.path());
+    let logger = Logger::open(LogConfig {
+        path: log_path.clone(),
+        max_bytes: 4096,
+        max_files: 0,
+        mirror_stderr: false,
+    })?;
+
+    let hostile = "ok\n2026-01-01T00:00:00.000Z INFO fake event=injected\r\t\"=\\\x1b\0";
+    logger.warn("host.session", "bad_input", &[("val", &hostile)]);
+    logger.error("host.session", "empty_val", &[("empty", &"")]);
+    logger.log(LogLevel::Info, "host.session", "plain", &[("k", &"simple")]);
+
+    let content = fs::read_to_string(&log_path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    check(lines.len() == 3, "hostile payload must not inject newlines")?;
+    let first = lines.first().copied().unwrap_or("");
+    check(
+        first.contains(
+            r#"val="ok\n2026-01-01T00:00:00.000Z INFO fake event=injected\r\t\"=\\\x1b\x00""#,
+        ),
+        "escaped hostile value mismatch",
+    )?;
+    check(
+        lines.get(1).copied().unwrap_or("").contains(r#"empty="""#),
+        "empty value must be quoted",
+    )?;
+    check(
+        lines.get(2).copied().unwrap_or("").contains("k=simple"),
+        "plain value must stay unquoted",
+    )?;
+
+    let trunc_path = dir.path().join("logs").join("trunc.log");
+    let trunc_logger = Logger::open(LogConfig {
+        path: trunc_path.clone(),
+        max_bytes: 128,
+        max_files: 0,
+        mirror_stderr: false,
+    })?;
+    for seq in 0..10_u32 {
+        trunc_logger.info("test", "tick", &[("seq", &seq), ("pad", &"xxxxxxxxxxxx")]);
+    }
+    check(
+        !rotated_log_path(&trunc_path, 1).exists(),
+        "max_files=0 must truncate in place without .1",
+    )?;
+    check(
+        fs::read_to_string(&trunc_path)?.contains("seq=9"),
+        "truncated active file must hold newest line",
+    )?;
+    check(
+        !env_flag_true("HERDR_RELAY_TEST_NONEXISTENT_FLAG_XYZ"),
+        "unset env flag must be false",
+    )?;
+    check(
+        !Logger::env_flag_true("HERDR_RELAY_TEST_NONEXISTENT_FLAG_XYZ"),
+        "Logger::env_flag_true unset must be false",
+    )?;
+    Ok(())
+}
+
+async fn emit_concurrent_logs(logger: Logger, task_id: u32) {
+    for seq in 0..20_u32 {
+        logger.info("connect.dial", "tick", &[("t", &task_id), ("s", &seq)]);
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn logging_concurrent_tasks_and_external_rotation() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let log_path = connect_log_path(dir.path());
+    let logger = Logger::open(LogConfig {
+        path: log_path.clone(),
+        max_bytes: 1024,
+        max_files: 3,
+        mirror_stderr: false,
+    })?;
+
+    let mut handles = Vec::new();
+    for task_id in 0..8_u32 {
+        handles.push(tokio::spawn(emit_concurrent_logs(logger.clone(), task_id)));
+    }
+    for handle in handles {
+        handle
+            .await
+            .map_err(|err| CoreError::InvalidInput(format!("log task join failed: {err}")))?;
+    }
+
+    let active = fs::read_to_string(&log_path)?;
+    check(
+        !active.is_empty(),
+        "concurrent active log must be non-empty",
+    )?;
+    for line in active.lines() {
+        check(
+            line.contains(" INFO connect.dial event=tick "),
+            &format!("corrupted concurrent log line: {line}"),
+        )?;
+    }
+
+    let dual_path = dir.path().join("logs").join("dual.log");
+    let logger_a = Logger::open(LogConfig {
+        path: dual_path.clone(),
+        max_bytes: 200,
+        max_files: 2,
+        mirror_stderr: false,
+    })?;
+    let logger_b = Logger::open(LogConfig {
+        path: dual_path.clone(),
+        max_bytes: 200,
+        max_files: 2,
+        mirror_stderr: false,
+    })?;
+    for seq in 0..10_u32 {
+        logger_a.info(
+            "dual",
+            "rotate",
+            &[("seq", &seq), ("pad", &"zzzzzzzzzzzzzz")],
+        );
+    }
+    logger_b.info("dual", "after_rotate", &[("from", &"b")]);
+    let dual_active = fs::read_to_string(&dual_path)?;
+    check(
+        dual_active.contains("event=after_rotate from=b"),
+        "second logger must reopen active path after inode rotation",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn storage_host_name_persistence_and_legacy_compat() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let cfg_dir = dir.path().join("cfg");
+
+    let mut identity = HostIdentityFile::load_or_create(&cfg_dir)?;
+    check(identity.host_name.is_none(), "new host_name must be None")?;
+
+    identity.host_name = Some("prod-box-1".to_owned());
+    identity.save(&cfg_dir)?;
+    let reloaded = HostIdentityFile::load_or_create(&cfg_dir)?;
+    check(
+        reloaded.host_name.as_deref() == Some("prod-box-1"),
+        "persisted host_name must roundtrip",
+    )?;
+
+    for bad_name in ["", "BAD_UPPER", "t1", "bad name"] {
+        let mut invalid = reloaded.clone();
+        invalid.host_name = Some(bad_name.to_owned());
+        check(
+            invalid.verify().is_err(),
+            &format!("invalid host_name '{bad_name}' must fail verify"),
+        )?;
+        check(
+            invalid.save(&cfg_dir).is_err(),
+            &format!("invalid host_name '{bad_name}' must fail save"),
+        )?;
+    }
+
+    let legacy_host_json = serde_json::json!({
+        "v": STORAGE_VERSION,
+        "host_id": reloaded.host_id,
+        "host_auth_sk": reloaded.host_auth_sk,
+        "host_auth_pk": reloaded.host_auth_pk,
+        "host_noise_sk": reloaded.host_noise_sk,
+        "host_noise_pk": reloaded.host_noise_pk,
+    });
+    write_json_atomic_0600(&host_identity_path(&cfg_dir), &legacy_host_json)?;
+    let from_legacy = HostIdentityFile::load_or_create(&cfg_dir)?;
+    check(
+        from_legacy.host_name.is_none(),
+        "legacy host.json without host_name must load as None",
+    )?;
+
+    let state_dir = dir.path().join("state");
+    let legacy_state = serde_json::json!({
+        "v": STORAGE_VERSION,
+        "hosts": {
+            reloaded.host_id.as_str(): {
+                "host_auth_pk": reloaded.host_auth_pk,
+                "clients": {}
+            }
+        }
+    });
+    write_json_atomic_0600(&relay_state_path(&state_dir), &legacy_state)?;
+    let loaded_state = RelayStateFile::load_or_empty(&state_dir)?;
+    let host_rec = loaded_state.hosts.get(&reloaded.host_id);
+    check(
+        host_rec.is_some_and(|rec| rec.host_name.is_none()),
+        "legacy state.json without host_name must load as None",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn protocol_host_name_and_backward_compat() -> Result<(), CoreError> {
+    let (_, auth_pk) = generate_ed25519_keypair()?;
+    let host_id = derive_host_id(&auth_pk);
+
+    let reg_none = HostControlMsg::Register {
+        access_token: SecretString::new("tok".to_owned()),
+        host_id: host_id.clone(),
+        host_auth_pk: auth_pk,
+        sig: "sig".to_owned(),
+        host_name: None,
+    };
+    let reg_none_json = serde_json::to_string(&reg_none)?;
+    check(
+        !reg_none_json.contains("host_name"),
+        "Register with host_name=None must omit host_name",
+    )?;
+    let parsed_legacy: HostControlMsg = serde_json::from_str(&reg_none_json)?;
+    check(
+        matches!(
+            parsed_legacy,
+            HostControlMsg::Register {
+                host_name: None,
+                ..
+            }
+        ),
+        "legacy Register JSON must decode host_name=None",
+    )?;
+
+    let reg_named = HostControlMsg::Register {
+        access_token: SecretString::new("tok".to_owned()),
+        host_id,
+        host_auth_pk: auth_pk,
+        sig: "sig".to_owned(),
+        host_name: Some("devbox".to_owned()),
+    };
+    let reg_named_rt: HostControlMsg = serde_json::from_str(&serde_json::to_string(&reg_named)?)?;
+    check(
+        matches!(reg_named_rt, HostControlMsg::Register { host_name: Some(ref n), .. } if n == "devbox"),
+        "Register with host_name=Some must roundtrip",
+    )?;
+
+    let rename_json = serde_json::to_string(&HostControlMsg::RenameHost {
+        host_name: "prodbox".to_owned(),
+    })?;
+    check(
+        rename_json == r#"{"type":"rename_host","host_name":"prodbox"}"#,
+        &format!("unexpected RenameHost JSON: {rename_json}"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn wire_host_name_validation_rules() -> Result<(), CoreError> {
+    check(is_valid_wire_host_name("devbox"), "valid machine name")?;
+    check(is_valid_wire_host_name("My-MacBook.local"), "OS hostname")?;
+    check(is_valid_wire_host_name(&"a".repeat(128)), "128-char name")?;
+    for bad in [
+        "",
+        &"a".repeat(129),
+        "bad\nname",
+        "bad\0name",
+        "bad\x1bname",
+    ] {
+        check(
+            !is_valid_wire_host_name(bad),
+            &format!("expected invalid wire host name: {bad:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ipc_request_host_name_and_backward_compat() -> Result<(), CoreError> {
+    let relay_url = RelayUrl::parse("wss://127.0.0.1:8787")?;
+    let legacy_login_req = serde_json::json!({
+        "type": "login",
+        "relay_url": relay_url,
+        "relay_fp": "",
+        "access_token": null
+    });
+    let parsed_login: HostDaemonRequest = serde_json::from_value(legacy_login_req)?;
+    check(
+        matches!(
+            parsed_login,
+            HostDaemonRequest::Login {
+                host_name: None,
+                ..
+            }
+        ),
+        "legacy Login request must decode host_name=None",
+    )?;
+
+    let rename_req = HostDaemonRequest::Rename {
+        host_name: "prodbox".to_owned(),
+    };
+    let rename_rt: HostDaemonRequest = serde_json::from_str(&serde_json::to_string(&rename_req)?)?;
+    check(
+        matches!(rename_rt, HostDaemonRequest::Rename { ref host_name } if host_name == "prodbox"),
+        "Rename request roundtrip",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn ipc_response_host_name_and_backward_compat() -> Result<(), CoreError> {
+    let (_, auth_pk) = generate_ed25519_keypair()?;
+    let host_id = derive_host_id(&auth_pk);
+
+    let legacy_login_ok = serde_json::json!({
+        "type": "login_ok",
+        "pairing_string": "abc123",
+        "exp": 1234,
+        "host_id": host_id,
+        "fingerprint_saved": false
+    });
+    let parsed_login_ok: HostDaemonResponse = serde_json::from_value(legacy_login_ok)?;
+    check(
+        matches!(
+            parsed_login_ok,
+            HostDaemonResponse::LoginOk {
+                host_name: None,
+                ..
+            }
+        ),
+        "legacy LoginOk must decode host_name=None",
+    )?;
+
+    let legacy_status = serde_json::json!({
+        "type": "status_ok",
+        "host_id": host_id,
+        "relays": [],
+        "clients": []
+    });
+    let parsed_status: HostDaemonResponse = serde_json::from_value(legacy_status)?;
+    check(
+        matches!(
+            parsed_status,
+            HostDaemonResponse::StatusOk {
+                host_name: None,
+                log_file: None,
+                ..
+            }
+        ),
+        "legacy StatusOk must decode host_name=None and log_file=None",
+    )?;
+
+    let rename_ok = HostDaemonResponse::RenameOk {
+        host_name: "prodbox".to_owned(),
+        previous_name: "devbox".to_owned(),
+        synced_relays: 2,
+    };
+    let rename_rt: HostDaemonResponse = serde_json::from_str(&serde_json::to_string(&rename_ok)?)?;
+    check(
+        matches!(
+            rename_rt,
+            HostDaemonResponse::RenameOk {
+                ref host_name,
+                ref previous_name,
+                synced_relays: 2,
+            } if host_name == "prodbox" && previous_name == "devbox"
+        ),
+        "RenameOk roundtrip",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn storage_write_atomic_0644_and_log_paths() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let unit_path = dir.path().join("services").join("herdr-relay.service");
+
+    write_atomic_0644(&unit_path, b"[Unit]\nDescription=herdr-relay\n")?;
+    check(
+        fs::read_to_string(&unit_path)? == "[Unit]\nDescription=herdr-relay\n",
+        "write_atomic_0644 content mismatch",
+    )?;
+    #[cfg(unix)]
+    assert_mode(&unit_path, 0o644)?;
+
+    write_atomic_0644(&unit_path, b"[Unit]\nDescription=updated\n")?;
+    check(
+        fs::read_to_string(&unit_path)? == "[Unit]\nDescription=updated\n",
+        "write_atomic_0644 overwrite mismatch",
+    )?;
+    #[cfg(unix)]
+    assert_mode(&unit_path, 0o644)?;
+
+    let state = dir.path().join("state");
+    check(logs_dir(&state) == state.join("logs"), "logs_dir path")?;
+    check(
+        relay_log_path(&state) == state.join("logs").join("relay.log"),
+        "relay_log_path",
+    )?;
+    check(
+        host_log_path(&state) == state.join("logs").join("host.log"),
+        "host_log_path",
+    )?;
+    check(
+        connect_log_path(&state) == state.join("logs").join("connect.log"),
+        "connect_log_path",
+    )?;
     Ok(())
 }

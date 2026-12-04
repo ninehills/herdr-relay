@@ -35,10 +35,6 @@ jobs:
             os: macos-latest
             archive: tar.gz
             bin: herdr-relay
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-            bin: herdr-relay.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -103,27 +99,6 @@ jobs:
           cp LICENSE README.md README.zh-CN.md "dist/${STAGE}/"
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
-
-      - name: Package (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-          BIN_NAME: ${{ matrix.bin }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $TAG = "${{ github.ref_name }}"
-          } else {
-            $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-            $TAG = "v$ver"
-          }
-          $STAGE = "herdr-relay-$TAG-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path "dist/$STAGE" | Out-Null
-          Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" "dist/$STAGE/$env:BIN_NAME"
-          Copy-Item LICENSE, README.md, README.zh-CN.md "dist/$STAGE/"
-          Compress-Archive -Path "dist/$STAGE" -DestinationPath "dist/$STAGE.zip"
-          Remove-Item -Recurse -Force "dist/$STAGE"
 
       - uses: actions/upload-artifact@v4
         with:

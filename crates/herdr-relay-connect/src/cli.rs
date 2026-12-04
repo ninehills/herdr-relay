@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
+use std::path::PathBuf;
 
 use herdr_relay_core::storage::{BindingFile, find_binding_by_name, list_bindings};
 use herdr_relay_core::types::{
@@ -7,10 +8,10 @@ use herdr_relay_core::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::ConnectConfig;
+use crate::config::{ConnectConfig, log_info};
 use crate::dial::best_effort_unbind;
 use crate::error::ConnectError;
-use crate::hc::{hc_machine_ls, hc_machine_rm};
+use crate::hc::{HcMachineView, extract_binding_id_from_via_target, hc_machine_ls, hc_machine_rm};
 use crate::pair::{PairOptions, PairResult, pair_machine};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub struct ConnectStatusEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectStatusReport {
     pub machines: Vec<ConnectStatusEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +40,47 @@ pub struct RemoveResult {
     pub removed_binding: Option<BindingId>,
     pub removed_hc_machine: bool,
     pub remote_notified: bool,
+}
+
+struct HcIndex {
+    by_binding: HashMap<BindingId, (String, String)>,
+    by_name: HashMap<String, String>,
+}
+
+struct ResolvedRmTarget {
+    binding: Option<BindingFile>,
+    hc_name: String,
+}
+
+fn build_hc_index(machines: Vec<HcMachineView>) -> HcIndex {
+    let mut by_binding = HashMap::new();
+    let mut by_name = HashMap::new();
+    for machine in machines {
+        if !machine.via {
+            continue;
+        }
+        if let Some(binding_id) = extract_binding_id_from_via_target(&machine.target) {
+            by_binding.insert(binding_id, (machine.name, machine.state));
+        } else {
+            by_name.insert(machine.name, machine.state);
+        }
+    }
+    HcIndex {
+        by_binding,
+        by_name,
+    }
+}
+
+fn resolve_status_identity(binding: &BindingFile, index: &HcIndex) -> (String, String) {
+    if let Some((live_name, live_state)) = index.by_binding.get(&binding.binding_id) {
+        return (live_name.clone(), live_state.clone());
+    }
+    let state = index
+        .by_name
+        .get(&binding.machine_name)
+        .cloned()
+        .unwrap_or_else(|| "detached".to_owned());
+    (binding.machine_name.clone(), state)
 }
 
 fn format_tls_pin_short(fp: Option<&SpkiFingerprint>) -> String {
@@ -95,6 +139,10 @@ pub fn format_status_report(
         let cells = row.each_ref().map(String::as_str);
         write_table_row(&mut out, &cells, &widths);
     }
+    if let Some(log_file) = &report.log_file {
+        out.push_str("\nLog file: ");
+        out.push_str(&log_file.to_string_lossy());
+    }
     Ok(out.trim_end_matches('\n').to_owned())
 }
 
@@ -114,22 +162,15 @@ pub async fn collect_connect_status(
     config: &ConnectConfig,
 ) -> Result<ConnectStatusReport, ConnectError> {
     let bindings = list_bindings(&config.config_dir)?;
-    let hc_states: HashMap<String, String> = hc_machine_ls(&config.hc_bin)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|machine| (machine.name, machine.state))
-        .collect();
+    let hc_machines = hc_machine_ls(&config.hc_bin).await.unwrap_or_default();
+    let index = build_hc_index(hc_machines);
 
     let machines = bindings
         .into_iter()
         .map(|binding| {
-            let state = hc_states
-                .get(&binding.machine_name)
-                .cloned()
-                .unwrap_or_else(|| "detached".to_owned());
+            let (name, state) = resolve_status_identity(&binding, &index);
             ConnectStatusEntry {
-                name: binding.machine_name,
+                name,
                 state,
                 relay_url: binding.relay_url,
                 relay_fp: binding.relay_fp,
@@ -140,7 +181,10 @@ pub async fn collect_connect_status(
             }
         })
         .collect();
-    Ok(ConnectStatusReport { machines })
+    Ok(ConnectStatusReport {
+        machines,
+        log_file: Some(config.log.path.clone()),
+    })
 }
 
 pub async fn run_connect_add(
@@ -167,15 +211,62 @@ pub async fn run_connect_status(
     format_status_report(&report, json)
 }
 
+async fn resolve_rm_target(
+    config: &ConnectConfig,
+    name: &str,
+) -> Result<ResolvedRmTarget, ConnectError> {
+    let by_name = find_binding_by_name(&config.config_dir, name)?;
+    let hc_machines = hc_machine_ls(&config.hc_bin).await.unwrap_or_default();
+
+    if let Some(binding) = by_name {
+        let hc_name = hc_machines
+            .into_iter()
+            .find(|machine| {
+                machine.via
+                    && extract_binding_id_from_via_target(&machine.target).as_ref()
+                        == Some(&binding.binding_id)
+            })
+            .map_or_else(|| name.to_owned(), |machine| machine.name);
+        return Ok(ResolvedRmTarget {
+            binding: Some(binding),
+            hc_name,
+        });
+    }
+
+    let binding = hc_machines
+        .into_iter()
+        .find(|machine| machine.via && machine.name == name)
+        .and_then(|machine| extract_binding_id_from_via_target(&machine.target))
+        .and_then(|binding_id| BindingFile::load(&config.config_dir, &binding_id).ok());
+
+    Ok(ResolvedRmTarget {
+        binding,
+        hc_name: name.to_owned(),
+    })
+}
+
 pub async fn run_connect_rm(
     config: &ConnectConfig,
     name: &str,
 ) -> Result<RemoveResult, ConnectError> {
-    let binding = find_binding_by_name(&config.config_dir, name)?;
-    if let Some(binding) = binding {
+    let target = resolve_rm_target(config, name).await?;
+    let logger = config.open_logger();
+
+    if let Some(binding) = target.binding {
         let remote_notified = best_effort_unbind(config, &binding).await;
         let _deleted = BindingFile::delete(&config.config_dir, &binding.binding_id)?;
-        let removed_hc_machine = hc_machine_rm(&config.hc_bin, name).await?;
+        let removed_hc_machine = hc_machine_rm(&config.hc_bin, &target.hc_name).await?;
+        log_info(
+            logger.as_ref(),
+            "connect.rm",
+            "machine_removed",
+            &[
+                ("name", &name),
+                ("binding_id", &binding.binding_id),
+                ("hc_removed", &removed_hc_machine),
+                ("remote_notified", &remote_notified),
+            ],
+        );
         return Ok(RemoveResult {
             name: name.to_owned(),
             removed_binding: Some(binding.binding_id),
@@ -184,10 +275,21 @@ pub async fn run_connect_rm(
         });
     }
 
-    let removed_hc_machine = hc_machine_rm(&config.hc_bin, name).await?;
+    let removed_hc_machine = hc_machine_rm(&config.hc_bin, &target.hc_name).await?;
     if !removed_hc_machine {
         return Err(ConnectError::BindingNotFound(name.to_owned()));
     }
+    log_info(
+        logger.as_ref(),
+        "connect.rm",
+        "machine_removed",
+        &[
+            ("name", &name),
+            ("binding_id", &"none"),
+            ("hc_removed", &removed_hc_machine),
+            ("remote_notified", &false),
+        ],
+    );
     Ok(RemoveResult {
         name: name.to_owned(),
         removed_binding: None,

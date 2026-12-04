@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use herdr_relay_core::crypto::{ct_eq_bytes, ct_eq_secret_str, random_b64url, sha256_hex};
 use herdr_relay_core::error::ErrorCode;
+use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::StreamKind;
 use herdr_relay_core::storage::{RelayClientRecord, RelayHostRecord, RelayStateFile, now_unix};
 use herdr_relay_core::types::{ClientId, HostId, KeyBytes32, SecretString, StreamId};
@@ -81,10 +82,24 @@ struct RelayStateInner {
     next_stream_entry_id: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RevokeClientOutcome {
+    pub(super) persisted_removed: bool,
+    pub(super) cancelled_streams: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReconcileOutcome {
+    pub(super) persisted_changed: bool,
+    pub(super) revoked_count: usize,
+    pub(super) cancelled_streams: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct RelayState {
     config: RelayConfig,
     access_token: SecretString,
+    logger: Logger,
     inner: Mutex<RelayStateInner>,
     persist_lock: AsyncMutex<()>,
 }
@@ -144,6 +159,7 @@ impl RelayState {
     pub(crate) fn load(
         config: RelayConfig,
         access_token: SecretString,
+        logger: Logger,
     ) -> Result<Arc<Self>, ServerError> {
         let persisted = RelayStateFile::load_or_empty(&config.state_dir)?;
         let rate_limiter = RateLimiter::new(config.rate_limits);
@@ -161,6 +177,7 @@ impl RelayState {
         Ok(Arc::new(Self {
             config,
             access_token,
+            logger,
             inner: Mutex::new(inner),
             persist_lock: AsyncMutex::new(()),
         }))
@@ -172,6 +189,10 @@ impl RelayState {
 
     pub(crate) fn access_token(&self) -> &str {
         self.access_token.expose()
+    }
+
+    pub(crate) fn logger(&self) -> &Logger {
+        &self.logger
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, RelayStateInner> {
@@ -226,13 +247,15 @@ impl RelayState {
         &self,
         host_id: &HostId,
         host_auth_pk: &KeyBytes32,
+        host_name: Option<&str>,
     ) -> Result<bool, ErrorCode> {
         let mut inner = self.lock_inner();
-        let Some(existing) = inner.persisted.hosts.get(host_id) else {
+        let Some(existing) = inner.persisted.hosts.get_mut(host_id) else {
             inner.persisted.hosts.insert(
                 host_id.clone(),
                 RelayHostRecord {
                     host_auth_pk: *host_auth_pk,
+                    host_name: host_name.map(str::to_owned),
                     clients: BTreeMap::new(),
                 },
             );
@@ -241,13 +264,39 @@ impl RelayState {
         if !ct_eq_bytes(existing.host_auth_pk.as_bytes(), host_auth_pk.as_bytes()) {
             return Err(ErrorCode::AuthFailed);
         }
+        if let Some(name) = host_name
+            && existing.host_name.as_deref() != Some(name)
+        {
+            existing.host_name = Some(name.to_owned());
+            return Ok(true);
+        }
         Ok(false)
+    }
+
+    pub(crate) fn host_name(&self, host_id: &HostId) -> Option<String> {
+        self.lock_inner()
+            .persisted
+            .hosts
+            .get(host_id)
+            .and_then(|record| record.host_name.clone())
+    }
+
+    pub(crate) fn rename_host(&self, host_id: &HostId, host_name: &str) -> bool {
+        let mut inner = self.lock_inner();
+        let Some(record) = inner.persisted.hosts.get_mut(host_id) else {
+            return false;
+        };
+        if record.host_name.as_deref() == Some(host_name) {
+            return false;
+        }
+        record.host_name = Some(host_name.to_owned());
+        true
     }
 
     pub(crate) fn install_host_session(
         self: &Arc<Self>,
         host_id: HostId,
-    ) -> (HostSessionGuard, mpsc::Receiver<HostControlCommand>) {
+    ) -> (HostSessionGuard, mpsc::Receiver<HostControlCommand>, bool) {
         let (tx, rx) = mpsc::channel(HOST_CONTROL_CHANNEL_CAP);
         let (generation, replaced) = {
             let mut inner = self.lock_inner();
@@ -258,15 +307,27 @@ impl RelayState {
                 .insert(host_id.clone(), ActiveHostSession { generation, tx });
             (generation, replaced)
         };
-        if let Some(old) = replaced {
+        let was_replaced = if let Some(old) = replaced {
+            self.logger.info(
+                "relay.control",
+                "host_replaced",
+                &[
+                    ("host_id", &host_id),
+                    ("old_gen", &old.generation),
+                    ("new_gen", &generation),
+                ],
+            );
             drop(old.tx.try_send(HostControlCommand::Shutdown));
-        }
+            true
+        } else {
+            false
+        };
         let guard = HostSessionGuard {
             state: Arc::clone(self),
             host_id,
             generation,
         };
-        (guard, rx)
+        (guard, rx, was_replaced)
     }
 
     fn remove_host_session(&self, host_id: &HostId, generation: u64) {
@@ -344,10 +405,13 @@ impl RelayState {
         }
     }
 
-    pub(crate) fn revoke_all_codes(&self, host_id: &HostId) {
-        self.lock_inner()
+    pub(crate) fn revoke_all_codes(&self, host_id: &HostId) -> usize {
+        let mut inner = self.lock_inner();
+        let before = inner.pending_codes.len();
+        inner
             .pending_codes
             .retain(|_, entry| &entry.host_id != host_id);
+        before.saturating_sub(inner.pending_codes.len())
     }
 
     pub(crate) fn insert_uncommitted_pair(
@@ -424,10 +488,18 @@ impl RelayState {
         Ok(())
     }
 
-    pub(crate) fn revoke_client(&self, host_id: &HostId, client_id: &ClientId) -> bool {
-        let (persisted_changed, cancelled) = self.revoke_client_inner(host_id, client_id);
+    pub(crate) fn revoke_client(
+        &self,
+        host_id: &HostId,
+        client_id: &ClientId,
+    ) -> RevokeClientOutcome {
+        let (persisted_removed, cancelled) = self.revoke_client_inner(host_id, client_id);
+        let cancelled_streams = cancelled.len();
         cancel_stream_entries(cancelled);
-        persisted_changed
+        RevokeClientOutcome {
+            persisted_removed,
+            cancelled_streams,
+        }
     }
 
     fn revoke_client_inner(
@@ -494,17 +566,27 @@ impl RelayState {
         Ok(inner.active_streams.remove(&key).unwrap_or_default())
     }
 
-    pub(crate) fn reconcile_host(&self, host_id: &HostId, active_client_ids: &[ClientId]) -> bool {
-        let (persisted_changed, to_cancel) = self.reconcile_host_inner(host_id, active_client_ids);
+    pub(crate) fn reconcile_host(
+        &self,
+        host_id: &HostId,
+        active_client_ids: &[ClientId],
+    ) -> ReconcileOutcome {
+        let (persisted_changed, revoked_count, to_cancel) =
+            self.reconcile_host_inner(host_id, active_client_ids);
+        let cancelled_streams = to_cancel.len();
         cancel_stream_entries(to_cancel);
-        persisted_changed
+        ReconcileOutcome {
+            persisted_changed,
+            revoked_count,
+            cancelled_streams,
+        }
     }
 
     fn reconcile_host_inner(
         &self,
         host_id: &HostId,
         active_client_ids: &[ClientId],
-    ) -> (bool, Vec<ActiveStreamEntry>) {
+    ) -> (bool, usize, Vec<ActiveStreamEntry>) {
         let active_set: HashSet<&ClientId> = active_client_ids.iter().collect();
         let mut inner = self.lock_inner();
         let mut revoked_ids = Vec::new();
@@ -530,6 +612,7 @@ impl RelayState {
                 .remove(&(host_id.clone(), cid.clone()));
             revoked_ids.push(cid);
         }
+        let revoked_count = revoked_ids.len();
         let mut cancelled = Vec::new();
         for cid in revoked_ids {
             let entries = inner
@@ -538,7 +621,7 @@ impl RelayState {
                 .unwrap_or_default();
             cancelled.extend(entries);
         }
-        (persisted_changed, cancelled)
+        (persisted_changed, revoked_count, cancelled)
     }
 
     pub(crate) fn register_pending_stream(

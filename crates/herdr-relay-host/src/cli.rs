@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, BufRead, IsTerminal as _, Write};
+use std::path::PathBuf;
 
 use herdr_relay_core::error::CoreError;
 use herdr_relay_core::ipc::{
@@ -15,7 +16,10 @@ use herdr_relay_core::types::{
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use crate::config::{HostCliConfig, HostLoginArgs, HostRevokeArgs, HostStatusArgs};
+use crate::config::{
+    HostCliConfig, HostLoginArgs, HostRenameArgs, HostRevokeArgs, HostStatusArgs, local_hostname,
+    validate_host_name,
+};
 use crate::error::HostError;
 use crate::ipc_client::{ensure_daemon_running, is_daemon_unreachable, send_request};
 
@@ -68,6 +72,9 @@ where
 {
     install_crypto_provider();
     config.validate()?;
+    if let Some(ref name) = args.name {
+        validate_host_name(name)?;
+    }
     let relay_url = RelayUrl::parse(&args.relay_url)?;
     let (exists, existing_fp) = lookup_existing_relay(config, &relay_url).await?;
 
@@ -86,6 +93,7 @@ where
             relay_url: relay_url.clone(),
             relay_fp,
             access_token,
+            host_name: args.name,
         },
         config.ipc_timeout,
     )
@@ -101,13 +109,14 @@ fn render_login_response<W: Write>(
     relay_fp: Option<SpkiFingerprint>,
     json: bool,
 ) -> Result<(), HostError> {
-    let (pairing_string, exp, host_id, fingerprint_saved) = match response {
+    let (pairing_string, exp, host_id, fingerprint_saved, host_name) = match response {
         HostDaemonResponse::LoginOk {
             pairing_string,
             exp,
             host_id,
             fingerprint_saved,
-        } => (pairing_string, exp, host_id, fingerprint_saved),
+            host_name,
+        } => (pairing_string, exp, host_id, fingerprint_saved, host_name),
         HostDaemonResponse::Error { code, message } => {
             return Err(HostError::from_daemon_error(code, message));
         }
@@ -124,12 +133,20 @@ fn render_login_response<W: Write>(
                 pairing_string,
                 exp,
                 host_id,
+                host_name,
                 relay_url,
                 relay_fp,
             },
         );
     }
-    write_login_text(out, &relay_url, &pairing_string, exp, fingerprint_saved)
+    write_login_text(
+        out,
+        &relay_url,
+        host_name.as_deref(),
+        &pairing_string,
+        exp,
+        fingerprint_saved,
+    )
 }
 
 async fn lookup_existing_relay(
@@ -240,6 +257,8 @@ struct LoginJsonOutput {
     pairing_string: SecretString,
     exp: i64,
     host_id: HostId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_name: Option<String>,
     relay_url: RelayUrl,
     #[serde(with = "opt_spki_fingerprint")]
     relay_fp: Option<SpkiFingerprint>,
@@ -255,6 +274,7 @@ fn write_login_json<W: Write>(out: &mut W, payload: &LoginJsonOutput) -> Result<
 fn write_login_text<W: Write>(
     out: &mut W,
     relay_url: &RelayUrl,
+    host_name: Option<&str>,
     pairing_string: &SecretString,
     exp: i64,
     fingerprint_saved: bool,
@@ -266,7 +286,11 @@ fn write_login_text<W: Write>(
     };
     let ttl_str = format_remaining_ttl(exp - now_unix());
     let token = pairing_string.expose();
-    writeln!(out, "Connected to {relay_url}{suffix}")?;
+    if let Some(name) = host_name {
+        writeln!(out, "Connected to {relay_url} as '{name}'{suffix}")?;
+    } else {
+        writeln!(out, "Connected to {relay_url}{suffix}")?;
+    }
     writeln!(out, "One-time pairing token (expires in {ttl_str}):")?;
     writeln!(out, "  {token}")?;
     writeln!(out)?;
@@ -277,9 +301,109 @@ fn write_login_text<W: Write>(
 }
 
 #[derive(Debug, Serialize)]
+struct RenameJsonOutput {
+    host_name: String,
+    previous_name: String,
+    synced_relays: usize,
+    online: bool,
+}
+
+pub async fn run_host_rename(
+    config: &HostCliConfig,
+    args: HostRenameArgs,
+) -> Result<(), HostError> {
+    let mut stdout = io::stdout();
+    run_host_rename_to(config, args, &mut stdout).await
+}
+
+pub async fn run_host_rename_to<W: Write + Send>(
+    config: &HostCliConfig,
+    args: HostRenameArgs,
+    out: &mut W,
+) -> Result<(), HostError> {
+    config.validate()?;
+    validate_host_name(&args.name)?;
+
+    let request = HostDaemonRequest::Rename {
+        host_name: args.name.clone(),
+    };
+    let result = match send_request(&config.socket_path, &request, config.ipc_timeout).await {
+        Ok(HostDaemonResponse::RenameOk {
+            host_name,
+            previous_name,
+            synced_relays,
+        }) => RenameJsonOutput {
+            host_name,
+            previous_name,
+            synced_relays,
+            online: true,
+        },
+        Ok(HostDaemonResponse::Error { code, message }) => {
+            return Err(HostError::from_daemon_error(code, message));
+        }
+        Ok(_) => {
+            return Err(HostError::Daemon(
+                "unexpected daemon response to rename".to_owned(),
+            ));
+        }
+        Err(err) if is_daemon_unreachable(&err) => apply_offline_rename(config, args.name)?,
+        Err(err) => return Err(err),
+    };
+
+    if args.json {
+        let text = serde_json::to_string_pretty(&result).map_err(CoreError::Json)?;
+        writeln!(out, "{text}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    write_rename_text(out, &result)
+}
+
+fn apply_offline_rename(
+    config: &HostCliConfig,
+    new_name: String,
+) -> Result<RenameJsonOutput, HostError> {
+    let mut identity = HostIdentityFile::load_or_create(&config.config_dir)?;
+    let previous_name = identity.host_name.clone().unwrap_or_else(local_hostname);
+    identity.host_name = Some(new_name.clone());
+    identity.save(&config.config_dir)?;
+    Ok(RenameJsonOutput {
+        host_name: new_name,
+        previous_name,
+        synced_relays: 0,
+        online: false,
+    })
+}
+
+fn write_rename_text<W: Write>(out: &mut W, result: &RenameJsonOutput) -> Result<(), HostError> {
+    if result.online {
+        writeln!(
+            out,
+            "Host renamed from '{}' to '{}' (synced {} connected relay(s))",
+            result.previous_name, result.host_name, result.synced_relays
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Host renamed offline from '{}' to '{}' (will sync on next daemon start)",
+            result.previous_name, result.host_name
+        )?;
+    }
+    writeln!(
+        out,
+        "Existing controllers can update their local alias with: hc machine rename {} {}",
+        result.previous_name, result.host_name
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
 struct StatusJsonOutput {
     host_id: Option<HostId>,
+    host_name: Option<String>,
     daemon_running: bool,
+    log_file: PathBuf,
     relays: Vec<RelayStatusView>,
     clients: Vec<ClientStatusView>,
 }
@@ -319,11 +443,15 @@ async fn fetch_status_view(config: &HostCliConfig) -> Result<StatusJsonOutput, H
     {
         Ok(HostDaemonResponse::StatusOk {
             host_id,
+            host_name,
+            log_file,
             relays,
             clients,
         }) => Ok(StatusJsonOutput {
             host_id: Some(host_id),
+            host_name,
             daemon_running: true,
+            log_file: log_file.unwrap_or_else(|| config.log_path.clone()),
             relays,
             clients,
         }),
@@ -340,12 +468,15 @@ async fn fetch_status_view(config: &HostCliConfig) -> Result<StatusJsonOutput, H
 
 fn load_offline_status(config: &HostCliConfig) -> Result<StatusJsonOutput, HostError> {
     let id_path = host_identity_path(&config.config_dir);
-    let host_id = match read_json::<HostIdentityFile>(&id_path) {
+    let (host_id, host_name) = match read_json::<HostIdentityFile>(&id_path) {
         Ok(identity) => {
             identity.verify()?;
-            Some(identity.host_id)
+            let name = identity.host_name.unwrap_or_else(local_hostname);
+            (Some(identity.host_id), Some(name))
         }
-        Err(CoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(CoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            (None, Some(local_hostname()))
+        }
         Err(err) => return Err(HostError::Core(err)),
     };
 
@@ -374,7 +505,9 @@ fn load_offline_status(config: &HostCliConfig) -> Result<StatusJsonOutput, HostE
     }
     Ok(StatusJsonOutput {
         host_id,
+        host_name,
         daemon_running: false,
+        log_file: config.log_path.clone(),
         relays,
         clients,
     })
@@ -386,33 +519,50 @@ fn write_status_tables<W: Write>(out: &mut W, status: &StatusJsonOutput) -> Resu
         .host_id
         .as_ref()
         .map_or_else(|| "-".to_owned(), HostId::abbreviated);
+    let host_name_col = status.host_name.as_deref().unwrap_or("-");
 
-    let mut relay_rows = vec![vec![
+    let relay_rows = build_relay_rows(&status.relays, &host_id_col, now);
+    let client_rows = build_client_rows(&status.clients, now);
+
+    writeln!(out, "HOST: {host_name_col} ({host_id_col})")?;
+    writeln!(out)?;
+    writeln!(out, "RELAYS")?;
+    write_aligned_table(out, &relay_rows)?;
+    writeln!(out)?;
+    writeln!(out, "CLIENTS")?;
+    write_aligned_table(out, &client_rows)?;
+    writeln!(out)?;
+    writeln!(out, "Log file: {}", status.log_file.display())?;
+    out.flush()?;
+    Ok(())
+}
+
+fn build_relay_rows(relays: &[RelayStatusView], host_id_col: &str, now: i64) -> Vec<Vec<String>> {
+    let mut rows = vec![vec![
         "RELAY".to_owned(),
         "STATE".to_owned(),
         "TLS PIN".to_owned(),
         "HOST ID".to_owned(),
         "PENDING".to_owned(),
     ]];
-    for relay in &status.relays {
+    for relay in relays {
         let pin = relay
             .relay_fp
             .map_or_else(|| "webpki".to_owned(), |fp| fp.abbreviated());
         let pending = format_pending_cell(relay.pending_codes, relay.next_code_exp, now);
-        relay_rows.push(vec![
+        rows.push(vec![
             relay.relay_url.to_string(),
             relay.state.clone(),
             pin,
-            host_id_col.clone(),
+            host_id_col.to_owned(),
             pending,
         ]);
     }
+    rows
+}
 
-    writeln!(out, "RELAYS")?;
-    write_aligned_table(out, &relay_rows)?;
-    writeln!(out)?;
-
-    let mut client_rows = vec![vec![
+fn build_client_rows(clients: &[ClientStatusView], now: i64) -> Vec<Vec<String>> {
+    let mut rows = vec![vec![
         "CLIENT ID".to_owned(),
         "CLIENT NAME".to_owned(),
         "RELAY".to_owned(),
@@ -420,9 +570,9 @@ fn write_status_tables<W: Write>(out: &mut W, status: &StatusJsonOutput) -> Resu
         "STREAMS".to_owned(),
         "SINCE / LAST SEEN".to_owned(),
     ]];
-    for client in &status.clients {
+    for client in clients {
         let time_col = format_client_time(client.connected_since, client.last_seen, now);
-        client_rows.push(vec![
+        rows.push(vec![
             client.client_id.to_string(),
             client.client_name.clone(),
             client.relay_url.to_string(),
@@ -431,11 +581,7 @@ fn write_status_tables<W: Write>(out: &mut W, status: &StatusJsonOutput) -> Resu
             time_col,
         ]);
     }
-
-    writeln!(out, "CLIENTS")?;
-    write_aligned_table(out, &client_rows)?;
-    out.flush()?;
-    Ok(())
+    rows
 }
 
 fn write_aligned_table<W: Write>(out: &mut W, rows: &[Vec<String>]) -> Result<(), HostError> {
@@ -662,6 +808,7 @@ fn apply_offline_revoke(
         | HostDaemonRequest::Ping
         | HostDaemonRequest::GetRelay { .. }
         | HostDaemonRequest::Login { .. }
+        | HostDaemonRequest::Rename { .. }
         | HostDaemonRequest::Status => Ok((0, 0)),
     }
 }
