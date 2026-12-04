@@ -19,7 +19,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use herdr_relay_connect::{ConnectConfig, PairOptions, PairResult, dial_with_io, pair_machine};
-use herdr_relay_core::storage::daemon_socket_path;
 use herdr_relay_core::tls::install_crypto_provider;
 use herdr_relay_core::types::{BindingId, SecretString, SpkiFingerprint};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
@@ -126,6 +125,7 @@ async fn spawn_relay_process(
         .arg(listen_addr.to_string())
         .args(extra_args)
         .env("XDG_STATE_HOME", xdg_state_home)
+        .env_remove("XDG_RUNTIME_DIR")
         .env_remove("HERDR_RELAY_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -220,7 +220,7 @@ async fn start_host_daemon(
     hc_bin: PathBuf,
     reconnect_initial: Duration,
 ) -> TestResult<RunningHostDaemon> {
-    let socket_path = daemon_socket_path(&config_dir);
+    let socket_path = config_dir.join("daemon.sock");
     let config = HostDaemonConfig {
         config_dir,
         socket_path,
@@ -237,7 +237,7 @@ async fn start_host_daemon(
 }
 
 fn make_host_cli_config(config_dir: PathBuf) -> HostCliConfig {
-    let socket_path = daemon_socket_path(&config_dir);
+    let socket_path = config_dir.join("daemon.sock");
     HostCliConfig {
         config_dir,
         socket_path,

@@ -184,6 +184,7 @@ pub async fn send_daemon_request(
     _request: &HostDaemonRequest,
     _timeout: Duration,
 ) -> Result<HostDaemonResponse, CoreError> {
+    tokio::task::yield_now().await;
     Err(CoreError::InvalidInput(
         "unix domain socket ipc is unsupported on this platform".to_owned(),
     ))

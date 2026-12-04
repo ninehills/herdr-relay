@@ -14,7 +14,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/ninehills/herdr-relay"
-homepage = "https://github.com/ninehills/herdr-relay"
 
 [workspace.dependencies]
 herdr-relay-core = { path = "crates/herdr-relay-core" }
@@ -141,7 +140,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "End-to-end encrypted WSS relay for herdr-core (hc)"
 readme = "README.md"
 keywords = ["relay", "websocket", "noise", "e2ee", "herdr"]

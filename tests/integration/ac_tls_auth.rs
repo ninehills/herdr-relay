@@ -227,6 +227,7 @@ async fn ac1_no_tls_loopback_and_cli_help() -> TestResult {
     let bad = Command::new(bin_path())
         .args(["serve", "--no-tls", "--listen", "0.0.0.0:0"])
         .env("XDG_STATE_HOME", tmp.path().join("bad-state"))
+        .env_remove("XDG_RUNTIME_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

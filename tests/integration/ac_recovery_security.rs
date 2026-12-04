@@ -4,9 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use herdr_relay_core::storage::{
-    BindingFile, HostIdentityFile, binding_path, bindings_dir, daemon_socket_path,
-    host_identity_path, read_json, relay_access_token_path, relay_state_path, relay_tls_dir,
-    relays_path,
+    BindingFile, HostIdentityFile, binding_path, bindings_dir, host_identity_path, read_json,
+    relay_access_token_path, relay_state_path, relay_tls_dir, relays_path,
 };
 use herdr_relay_core::types::SecretString;
 use herdr_relay_server::RelayTlsMode;
@@ -199,22 +198,33 @@ async fn ac9_credential_permissions_and_zero_secret_in_argv() -> TestResult {
     Ok(())
 }
 
+fn spawn_dial_child(
+    ctrl_xdg: &Path,
+    hc_bin: &Path,
+    binding_id: &str,
+    remote_cmd: &str,
+) -> TestResult<tokio::process::Child> {
+    Ok(Command::new(bin_path())
+        .args(["connect", "dial", binding_id, remote_cmd])
+        .env("XDG_CONFIG_HOME", ctrl_xdg)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("HERDR_RELAY_HC_BIN", hc_bin)
+        .env_remove("HERDR_RELAY_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?)
+}
+
 fn spawn_dial_process(
     ctrl_xdg: &Path,
     hc_bin: &Path,
     binding_id: &str,
     remote_cmd: &str,
 ) -> TestResult<ChildGuard> {
-    let child = Command::new(bin_path())
-        .args(["connect", "dial", binding_id, remote_cmd])
-        .env("XDG_CONFIG_HOME", ctrl_xdg)
-        .env("HERDR_RELAY_HC_BIN", hc_bin)
-        .env_remove("HERDR_RELAY_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    Ok(ChildGuard::new(child))
+    Ok(ChildGuard::new(spawn_dial_child(
+        ctrl_xdg, hc_bin, binding_id, remote_cmd,
+    )?))
 }
 
 async fn spawn_host_daemon_process(xdg_config: &Path, hc_bin: &Path) -> TestResult<ChildGuard> {
@@ -222,6 +232,7 @@ async fn spawn_host_daemon_process(xdg_config: &Path, hc_bin: &Path) -> TestResu
         Command::new(bin_path())
             .args(["host", "daemon"])
             .env("XDG_CONFIG_HOME", xdg_config)
+            .env_remove("XDG_RUNTIME_DIR")
             .env("HERDR_RELAY_HC_BIN", hc_bin)
             .env_remove("HERDR_RELAY_TOKEN")
             .stdin(Stdio::null())
@@ -229,7 +240,7 @@ async fn spawn_host_daemon_process(xdg_config: &Path, hc_bin: &Path) -> TestResu
             .stderr(Stdio::piped())
             .spawn()?,
     );
-    let sock = daemon_socket_path(&xdg_config.join("herdr-relay"));
+    let sock = xdg_config.join("herdr-relay").join("daemon.sock");
     for _ in 0..80 {
         if herdr_relay_host::ipc_client::ping_daemon(&sock, Duration::from_millis(200)).await {
             return Ok(guard);
@@ -265,7 +276,7 @@ fn verify_all_permissions(
         relay_state_path(relay_state_dir),
         host_identity_path(host_dir),
         relays_path(host_dir),
-        daemon_socket_path(host_dir),
+        host_dir.join("daemon.sock"),
         binding_path(ctrl_dir, binding_id),
     ];
     for file in &files_0600 {
@@ -367,20 +378,12 @@ async fn connect_dial_exits_promptly_with_open_stdin() -> TestResult {
     )
     .await?;
 
-    let mut child = Command::new(bin_path())
-        .args([
-            "connect",
-            "dial",
-            pair_res.binding_id.as_str(),
-            "echo open-stdin-ok",
-        ])
-        .env("XDG_CONFIG_HOME", &ctrl_xdg)
-        .env("HERDR_RELAY_HC_BIN", &hc_bin)
-        .env_remove("HERDR_RELAY_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_dial_child(
+        &ctrl_xdg,
+        &hc_bin,
+        pair_res.binding_id.as_str(),
+        "echo open-stdin-ok",
+    )?;
 
     let open_stdin = child.stdin.take().ok_or("missing piped stdin")?;
     let mut child_stdout = child.stdout.take().ok_or("missing piped stdout")?;
