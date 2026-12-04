@@ -1,0 +1,105 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use herdr_relay_core::types::SecretString;
+use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
+
+use crate::error::HostError;
+
+#[derive(Debug, Clone)]
+pub struct HostDaemonConfig {
+    pub config_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub connect_timeout: Duration,
+    pub heartbeat: WsHeartbeatConfig,
+    pub reconnect_initial: Duration,
+    pub reconnect_max: Duration,
+    pub ws_limits: WsLimits,
+    pub pair_handshake_timeout: Duration,
+    pub pair_commit_timeout: Duration,
+    pub hc_bin: PathBuf,
+}
+
+impl HostDaemonConfig {
+    pub fn validate(&self) -> Result<(), HostError> {
+        if self.connect_timeout.is_zero() {
+            return Err(HostError::InvalidConfig(
+                "connect_timeout must be non-zero".to_owned(),
+            ));
+        }
+        if self.heartbeat.ping_interval.is_zero() || self.heartbeat.pong_timeout.is_zero() {
+            return Err(HostError::InvalidConfig(
+                "heartbeat intervals must be non-zero".to_owned(),
+            ));
+        }
+        if self.reconnect_initial.is_zero() || self.reconnect_max < self.reconnect_initial {
+            return Err(HostError::InvalidConfig(
+                "reconnect backoff bounds are invalid".to_owned(),
+            ));
+        }
+        if self.pair_handshake_timeout.is_zero() || self.pair_commit_timeout.is_zero() {
+            return Err(HostError::InvalidConfig(
+                "pairing timeouts must be non-zero".to_owned(),
+            ));
+        }
+        if self.ws_limits.max_message_size == 0 || self.ws_limits.max_frame_size == 0 {
+            return Err(HostError::InvalidConfig(
+                "ws_limits must be non-zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostCliConfig {
+    pub config_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub connect_timeout: Duration,
+    pub ipc_timeout: Duration,
+    pub daemon_start_timeout: Duration,
+    pub self_exe: PathBuf,
+}
+
+impl HostCliConfig {
+    pub fn validate(&self) -> Result<(), HostError> {
+        if self.connect_timeout.is_zero()
+            || self.ipc_timeout.is_zero()
+            || self.daemon_start_timeout.is_zero()
+        {
+            return Err(HostError::InvalidConfig(
+                "cli timeouts must be non-zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostLoginArgs {
+    pub relay_url: String,
+    pub access_token: Option<SecretString>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostStatusArgs {
+    pub json: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostRevokeArgs {
+    pub client_id: Option<String>,
+    pub relay_url: Option<String>,
+    pub codes: bool,
+    pub all: bool,
+}
+
+pub fn local_hostname() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|raw| raw.into_string().ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "host".to_owned())
+}

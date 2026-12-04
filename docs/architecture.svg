@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 660" width="1120" height="660" role="img" aria-label="herdr-relay M x N End-to-End Encrypted Architecture">
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    </style>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F766E"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1D4ED8"/>
+    </marker>
+  </defs>
+
+  <!-- Explicit light-slate card background for crisp rendering on GitHub light and dark themes -->
+  <rect x="0.75" y="0.75" width="1118.5" height="658.5" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="sans" font-size="19" font-weight="700" fill="#0F172A">herdr-relay Architecture</text>
+  <text x="28" y="54" class="sans" font-size="12" fill="#475569">M × N End-to-End Encrypted WSS Relay for herdr-core (hc)  ·  Untrusted Relay Model</text>
+
+  <!-- Legend -->
+  <g transform="translate(766, 20)">
+    <rect x="0" y="0" width="92" height="24" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1"/>
+    <circle cx="14" cy="12" r="4" fill="#10B981"/>
+    <text x="25" y="16" class="sans" font-size="11" font-weight="600" fill="#065F46">Trusted</text>
+
+    <rect x="102" y="0" width="104" height="24" rx="12" fill="#FFF7ED" stroke="#EA580C" stroke-width="1" stroke-dasharray="3,2"/>
+    <circle cx="116" cy="12" r="4" fill="#EA580C"/>
+    <text x="127" y="16" class="sans" font-size="11" font-weight="600" fill="#9A3412">Untrusted</text>
+
+    <rect x="216" y="0" width="110" height="24" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1"/>
+    <line x1="226" y1="12" x2="240" y2="12" stroke="#4F46E5" stroke-width="2.5"/>
+    <text x="247" y="16" class="sans" font-size="11" font-weight="600" fill="#312E81">E2EE Flow</text>
+  </g>
+
+  <!-- ==================== LEFT ZONE: TRUSTED CONTROLLERS (1..N) ==================== -->
+  <rect x="24" y="72" width="288" height="430" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
+  <rect x="36" y="82" width="264" height="24" rx="6" fill="#D1FAE5"/>
+  <text x="168" y="98" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#065F46">TRUSTED  ·  Controllers (1 .. N)</text>
+
+  <!-- Controller #1 Card -->
+  <rect x="38" y="114" width="260" height="152" rx="8" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.2"/>
+  <text x="50" y="134" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">Controller #1</text>
+  <rect x="184" y="121" width="102" height="18" rx="9" fill="#DCFCE7" stroke="#86EFAC" stroke-width="0.8"/>
+  <text x="235" y="133" text-anchor="middle" class="sans" font-size="9.5" font-weight="600" fill="#166534">No AccessToken</text>
+
+  <!-- hc box -->
+  <rect x="50" y="144" width="236" height="42" rx="6" fill="#F0FDF4" stroke="#6EE7B7" stroke-width="1"/>
+  <text x="168" y="161" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#0F172A">hc (herdr-core CLI / Server)</text>
+  <text x="168" y="177" text-anchor="middle" class="mono" font-size="9.5" fill="#334155">ls · exec --on · file · attach · put</text>
+
+  <!-- via bridge arrow -->
+  <line x1="168" y1="186" x2="168" y2="203" stroke="#047857" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
+  <text x="176" y="198" class="mono" font-size="9" fill="#047857">--via (binding_id)</text>
+
+  <!-- herdr-relay connect box -->
+  <rect x="50" y="206" width="236" height="48" rx="6" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+  <text x="168" y="224" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#1E3A8A">herdr-relay connect</text>
+  <text x="168" y="241" text-anchor="middle" class="mono" font-size="9.5" fill="#1E40AF">add &lt;Base62&gt;  |  dial &lt;binding_id&gt;</text>
+
+  <!-- Controller #2..N stacked card -->
+  <rect x="43" y="283" width="256" height="62" rx="8" fill="#D1FAE5" stroke="#6EE7B7" stroke-width="1"/>
+  <rect x="38" y="278" width="260" height="64" rx="8" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.2"/>
+  <text x="50" y="298" class="sans" font-size="12" font-weight="700" fill="#0F172A">Controller #2 ... #N</text>
+  <text x="50" y="315" class="sans" font-size="10" fill="#475569">Concurrent hc + herdr-relay connect clients</text>
+  <text x="50" y="331" class="mono" font-size="9.5" fill="#64748B">Per-client csk (X25519) &amp; reconnect_token</text>
+
+  <!-- Controller Local Credential Store -->
+  <rect x="38" y="358" width="260" height="130" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="50" y="378" class="sans" font-size="11.5" font-weight="700" fill="#0F172A">Local Credential Store</text>
+  <rect x="216" y="365" width="70" height="18" rx="9" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="251" y="377" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#334155">0700/0600</text>
+  <text x="50" y="398" class="mono" font-size="9.5" font-weight="600" fill="#334155">$XDG_CONFIG_HOME/herdr-relay/</text>
+  <text x="50" y="416" class="mono" font-size="9.5" fill="#0F172A">└─ bindings/&lt;binding_id&gt;.json</text>
+  <text x="58" y="433" class="mono" font-size="9.2" fill="#475569">relay_url · relay_fp (64-hex pin)</text>
+  <text x="58" y="449" class="mono" font-size="9.2" fill="#475569">host_id · hpk · client_id</text>
+  <text x="58" y="465" class="mono" font-size="9.2" fill="#475569">csk (X25519) · reconnect_token</text>
+  <text x="50" y="481" class="sans" font-size="9.5" font-weight="600" fill="#047857">Zero plaintext secrets in argv or hc config</text>
+
+  <!-- ==================== MIDDLE ZONE: UNTRUSTED RELAYS (1..M) ==================== -->
+  <rect x="382" y="72" width="356" height="430" rx="10" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.8" stroke-dasharray="6,4"/>
+  <rect x="394" y="82" width="332" height="24" rx="6" fill="#FFEDD5"/>
+  <text x="560" y="98" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#9A3412">UNTRUSTED  ·  Relays (1 .. M) — Ciphertext Routing Only</text>
+
+  <!-- Relay #1 Card -->
+  <rect x="396" y="114" width="328" height="232" rx="8" fill="#FFFFFF" stroke="#FDBA74" stroke-width="1.3"/>
+  <text x="410" y="133" class="sans" font-size="12" font-weight="700" fill="#7C2D12">Relay #1 — herdr-relay serve (WSS)</text>
+  <text x="410" y="148" class="sans" font-size="10" fill="#64748B">Auto ECDSA P-256 TLS (or --tls-cert / loopback --no-tls)</text>
+
+  <!-- Endpoint 1: /v1/host/control -->
+  <rect x="408" y="158" width="304" height="36" rx="5" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1"/>
+  <text x="418" y="172" class="mono" font-size="10.2" font-weight="700" fill="#92400E">WS /v1/host/control</text>
+  <text x="418" y="186" class="sans" font-size="9.5" fill="#78350F">Host: AccessToken + Ed25519 challenge-response</text>
+
+  <!-- Endpoint 2: /v1/pair -->
+  <rect x="408" y="200" width="304" height="36" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="418" y="214" class="mono" font-size="10.2" font-weight="700" fill="#0F172A">WS /v1/pair</text>
+  <text x="418" y="228" class="sans" font-size="9.5" fill="#475569">Controller: 1-time code (10m TTL, no AccessToken)</text>
+
+  <!-- Endpoint 3: /v1/client/stream -->
+  <rect x="408" y="242" width="304" height="36" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="418" y="256" class="mono" font-size="10.2" font-weight="700" fill="#0F172A">WS /v1/client/stream</text>
+  <text x="418" y="270" class="sans" font-size="9.5" fill="#475569">Controller: (host_id, client_id, reconnect_token)</text>
+
+  <!-- Endpoint 4: /v1/host/stream/{id} -->
+  <rect x="408" y="284" width="304" height="36" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="418" y="298" class="mono" font-size="10.2" font-weight="700" fill="#0F172A">WS /v1/host/stream/{stream_id}</text>
+  <text x="418" y="312" class="sans" font-size="9.5" fill="#475569">Host callback: 1-time host_stream_token (no AccessToken)</text>
+
+  <text x="560" y="337" text-anchor="middle" class="sans" font-size="9.5" font-weight="600" fill="#9A3412">128 KiB max frame  ·  512 KiB buffer  ·  Opaque binary bridge</text>
+
+  <!-- Relay #2..M stacked card -->
+  <rect x="401" y="363" width="324" height="48" rx="8" fill="#FFEDD5" stroke="#FDBA74" stroke-width="1"/>
+  <rect x="396" y="358" width="328" height="50" rx="8" fill="#FFFFFF" stroke="#FDBA74" stroke-width="1.2"/>
+  <text x="410" y="378" class="sans" font-size="11.5" font-weight="700" fill="#7C2D12">Relay #2 ... #M  (herdr-relay serve)</text>
+  <text x="410" y="396" class="sans" font-size="10" fill="#64748B">Multi-relay pool; Host connects to all M concurrently</text>
+
+  <!-- Relay State Store -->
+  <rect x="396" y="420" width="328" height="68" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="410" y="439" class="mono" font-size="10" font-weight="700" fill="#0F172A">$XDG_STATE_HOME/herdr-relay/</text>
+  <rect x="642" y="427" width="70" height="18" rx="9" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="677" y="439" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#334155">0700/0600</text>
+  <text x="410" y="457" class="mono" font-size="9.2" fill="#475569">tls/{cert,key}.pem · access_token (Host reg only)</text>
+  <text x="410" y="474" class="mono" font-size="9.2" fill="#475569">state.json (host_auth_pk + SHA-256 token hashes)</text>
+
+  <!-- ==================== RIGHT ZONE: TRUSTED HOST (BEHIND NAT) ==================== -->
+  <rect x="808" y="72" width="288" height="430" rx="10" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <rect x="820" y="82" width="264" height="24" rx="6" fill="#DBEAFE"/>
+  <text x="952" y="98" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#1E40AF">TRUSTED  ·  Host (Behind NAT)</text>
+
+  <!-- Host Daemon Card -->
+  <rect x="822" y="114" width="260" height="136" rx="8" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+  <text x="834" y="134" class="sans" font-size="12" font-weight="700" fill="#0F172A">herdr-relay host daemon</text>
+  <text x="834" y="151" class="sans" font-size="10" fill="#334155">• Maintains M outbound Control WS</text>
+  <text x="834" y="167" class="sans" font-size="10" fill="#334155">• Dials /v1/host/stream/{id} on demand</text>
+  <text x="834" y="183" class="sans" font-size="10" font-weight="600" fill="#1D4ED8">• Local-only 32B psk (never sent to Relay)</text>
+  <text x="834" y="199" class="sans" font-size="10" fill="#334155">• Local-first revoke + offline reconcile</text>
+  <rect x="834" y="210" width="236" height="28" rx="5" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="952" y="228" text-anchor="middle" class="mono" font-size="9.2" fill="#334155">daemon.sock (0600) ◄── host cli</text>
+
+  <!-- Subprocess arrow -->
+  <line x1="952" y1="250" x2="952" y2="267" stroke="#1D4ED8" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <text x="960" y="262" class="sans" font-size="9.5" font-weight="600" fill="#1D4ED8">post-Noise OPEN</text>
+
+  <!-- hc connect / Remote Execution Card -->
+  <rect x="822" y="270" width="260" height="72" rx="8" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+  <text x="834" y="290" class="sans" font-size="11.5" font-weight="700" fill="#0F172A">hc connect / Remote Command</text>
+  <text x="834" y="307" class="sans" font-size="10" fill="#475569">Spawned only after verified E2EE OPEN</text>
+  <text x="834" y="324" class="mono" font-size="9.5" fill="#475569">stdin / stdout / stderr / exit code</text>
+
+  <!-- Host Local Credential Store -->
+  <rect x="822" y="358" width="260" height="130" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="834" y="378" class="sans" font-size="11.5" font-weight="700" fill="#0F172A">Local Credential Store</text>
+  <rect x="1000" y="365" width="70" height="18" rx="9" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="1035" y="377" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#334155">0700/0600</text>
+  <text x="834" y="398" class="mono" font-size="9.5" font-weight="600" fill="#334155">$XDG_CONFIG_HOME/herdr-relay/</text>
+  <text x="834" y="416" class="mono" font-size="9.2" fill="#0F172A">├─ host.json (Ed25519 + X25519 hsk)</text>
+  <text x="834" y="433" class="mono" font-size="9.2" fill="#0F172A">├─ relays.json (pinned relay_fp,</text>
+  <text x="834" y="449" class="mono" font-size="9.2" fill="#475569">│    access_token, authorized cpk)</text>
+  <text x="834" y="465" class="mono" font-size="9.2" fill="#475569">└─ daemon.sock (local IPC socket)</text>
+  <text x="834" y="481" class="sans" font-size="9.5" font-weight="600" fill="#1D4ED8">Host owns final auth &amp; instant revoke</text>
+
+  <!-- ==================== INTER-ZONE ARROWS ==================== -->
+  <!-- Controller -> Relay /v1/pair -->
+  <line x1="286" y1="218" x2="405" y2="218" stroke="#0F766E" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <rect x="323" y="207" width="48" height="18" rx="9" fill="#CCFBF1" stroke="#14B8A6" stroke-width="0.8"/>
+  <text x="347" y="219" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#115E59">Pair</text>
+
+  <!-- Controller <-> Relay /v1/client/stream -->
+  <path d="M 286 244 L 306 244 L 306 260 L 405 260" fill="none" stroke="#4F46E5" stroke-width="2" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)"/>
+  <rect x="319" y="250" width="56" height="18" rx="9" fill="#E0E7FF" stroke="#6366F1" stroke-width="0.8"/>
+  <text x="347" y="262" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#312E81">Stream</text>
+
+  <!-- Host -> Relay /v1/host/control -->
+  <line x1="822" y1="176" x2="715" y2="176" stroke="#D97706" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
+  <rect x="742" y="165" width="58" height="18" rx="9" fill="#FEF3C7" stroke="#F59E0B" stroke-width="0.8"/>
+  <text x="771" y="177" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#92400E">Control</text>
+
+  <!-- Host -> Relay /v1/host/stream/{id} (NAT outbound callback) -->
+  <path d="M 822 200 L 802 200 L 802 302 L 715 302" fill="none" stroke="#4F46E5" stroke-width="2" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)"/>
+  <rect x="734" y="293" width="60" height="18" rx="9" fill="#E0E7FF" stroke="#6366F1" stroke-width="0.8"/>
+  <text x="764" y="305" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#312E81">Callback</text>
+
+  <!-- ==================== CRYPTOGRAPHIC & TRUST LAYER STRIP ==================== -->
+  <rect x="24" y="514" width="1072" height="130" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Outer TLS Layer -->
+  <rect x="38" y="524" width="506" height="30" rx="6" fill="#F1F5F9" stroke="#64748B" stroke-width="1"/>
+  <text x="291" y="543" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#1E293B">Outer Transport: TLS 1.3 + 256-bit SPKI SHA-256 Pin (Controller ↔ Relay · Strict Pin)</text>
+
+  <rect x="576" y="524" width="506" height="30" rx="6" fill="#F1F5F9" stroke="#64748B" stroke-width="1"/>
+  <text x="829" y="543" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#1E293B">Outer Transport: TLS 1.3 + 256-bit SPKI SHA-256 Pin (Relay ↔ Host · TOFU [y/N])</text>
+
+  <!-- Inner E2EE Tunnel Layer -->
+  <rect x="38" y="562" width="1044" height="38" rx="7" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.8"/>
+  <text x="560" y="577" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#312E81">Inner E2EE Tunnel  (Controller ◄══════════════════════════════► Host  ·  Relay Cannot Decrypt or Forge)</text>
+  <text x="560" y="593" text-anchor="middle" class="mono" font-size="9.5" fill="#3730A3">Pairing: Noise_IKpsk1 (1-time Base62 + local-only PSK)  |  Data: Noise_IK (1-RTT, 32 KiB chunks: OPEN / STDIN / STDOUT / STDERR / EXIT)</text>
+
+  <!-- Control Auth Note -->
+  <rect x="38" y="608" width="1044" height="26" rx="6" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1"/>
+  <text x="560" y="625" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#92400E">Host Control WS (/v1/host/control): Fixed AccessToken + Ed25519 Challenge-Response  ·  Controller never requires AccessToken  ·  Single-use Base62 code (10m TTL)</text>
+</svg>
