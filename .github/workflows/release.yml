@@ -19,11 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             archive: tar.gz
             bin: herdr-relay
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin: herdr-relay
@@ -51,7 +51,20 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Install Zig
+        if: contains(matrix.target, 'linux-musl')
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: contains(matrix.target, 'linux-musl')
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build release binary (Linux musl)
+        if: contains(matrix.target, 'linux-musl')
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }} --bin herdr-relay
+
       - name: Build release binary
+        if: "!contains(matrix.target, 'linux-musl')"
         run: cargo build --release --locked --target ${{ matrix.target }} --bin herdr-relay
 
       - name: Package (Unix)
@@ -66,13 +79,29 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
           fi
+          BIN_PATH="target/${TARGET}/release/${BIN_NAME}"
+          if [[ "${TARGET}" == *linux-musl ]]; then
+            file "${BIN_PATH}" | grep -q 'statically linked' || {
+              echo "error: ${BIN_PATH} is not statically linked" >&2
+              file "${BIN_PATH}" >&2
+              exit 1
+            }
+          fi
+          HOST_OS="$(uname -s)"
+          HOST_ARCH="$(uname -m)"
+          case "${HOST_OS}:${HOST_ARCH}:${TARGET}" in
+            Linux:x86_64:x86_64-unknown-linux-* | \
+            Linux:aarch64:aarch64-unknown-linux-* | \
+            Darwin:arm64:aarch64-apple-darwin | \
+            Darwin:x86_64:x86_64-apple-darwin)
+              "${BIN_PATH}" --version
+              ;;
+          esac
           STAGE="herdr-relay-${TAG}-${TARGET}"
           mkdir -p "dist/${STAGE}"
-          BIN_PATH="target/${TARGET}/release/${BIN_NAME}"
-          strip "${BIN_PATH}" || true
           cp "${BIN_PATH}" "dist/${STAGE}/${BIN_NAME}"
-          cp LICENSE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          cp LICENSE README.md README.zh-CN.md "dist/${STAGE}/"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
 
       - name: Package (Windows)
@@ -92,7 +121,7 @@ jobs:
           $STAGE = "herdr-relay-$TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path "dist/$STAGE" | Out-Null
           Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" "dist/$STAGE/$env:BIN_NAME"
-          Copy-Item LICENSE, README.md "dist/$STAGE/"
+          Copy-Item LICENSE, README.md, README.zh-CN.md "dist/$STAGE/"
           Compress-Archive -Path "dist/$STAGE" -DestinationPath "dist/$STAGE.zip"
           Remove-Item -Recurse -Force "dist/$STAGE"
 

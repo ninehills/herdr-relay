@@ -24,10 +24,10 @@ detect_target() {
 
     case "${os}:${arch}" in
         Linux:x86_64 | Linux:amd64)
-            printf '%s\n' "x86_64-unknown-linux-gnu"
+            printf '%s\n' "x86_64-unknown-linux-musl"
             ;;
         Linux:aarch64 | Linux:arm64)
-            printf '%s\n' "aarch64-unknown-linux-gnu"
+            printf '%s\n' "aarch64-unknown-linux-musl"
             ;;
         Darwin:arm64 | Darwin:aarch64)
             printf '%s\n' "aarch64-apple-darwin"

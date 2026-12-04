@@ -65,6 +65,14 @@ cargo install --path .
 cargo install --git https://github.com/ninehills/herdr-relay
 ```
 
+### 本地交叉编译
+
+在本地构建 macOS（`arm64` / `x86_64`）与静态链接 Linux `musl`（`x86_64` / `arm64`）发布归档并输出至 `dist/`（需安装 `rustup`、`zig` 与 `cargo-zigbuild`）：
+
+```bash
+make setup && make dist
+```
+
 ---
 
 ## 2. 启动中继服务端（Relay）

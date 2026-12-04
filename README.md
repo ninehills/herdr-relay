@@ -65,6 +65,14 @@ cargo install --path .
 cargo install --git https://github.com/ninehills/herdr-relay
 ```
 
+### Local Cross-Compilation
+
+Build macOS (`arm64` / `x86_64`) and statically linked Linux `musl` (`x86_64` / `arm64`) release archives into `dist/` (requires `rustup`, `zig`, and `cargo-zigbuild`):
+
+```bash
+make setup && make dist
+```
+
 ---
 
 ## 2. Start the Relay Server (`serve`)
