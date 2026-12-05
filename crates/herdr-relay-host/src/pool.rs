@@ -1,20 +1,22 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use herdr_relay_core::base62::encode_pairing;
-use herdr_relay_core::crypto::{b64url_decode_32, b64url_encode, random_u64, sign_host_challenge};
+use herdr_relay_core::crypto::{
+    b64url_decode_32, b64url_encode, ct_eq_secret_str, random_u64, sign_host_challenge,
+};
 use herdr_relay_core::error::{CoreError, ErrorCode};
 use herdr_relay_core::ipc::{ClientStatusView, RelayStatusView};
 use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::{
     HostControlMsg, HostStreamMsg, HostStreamServerMsg, PATH_HOST_CONTROL, ServerControlMsg,
-    StreamKind, host_stream_path,
+    StreamKind, WS_CLOSE_SESSION_REPLACED, host_stream_path,
 };
 use herdr_relay_core::storage::{
     AuthorizedClient, HostIdentityFile, RelayEntry, RelaysFile, now_unix,
@@ -24,11 +26,12 @@ use herdr_relay_core::types::{
     SecretString, SpkiFingerprint, StreamId,
 };
 use herdr_relay_core::ws::{
-    HeartbeatAction, HeartbeatState, WsLimits, WsStream, connect_wss, recv_json, send_json,
+    HeartbeatAction, HeartbeatState, WsLimits, WsStream, connect_wss, recv_json, send_json_timeout,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::config::{HostDaemonConfig, local_hostname, validate_host_name};
 use crate::error::HostError;
@@ -37,6 +40,8 @@ use crate::session::{DataStreamArgs, handle_data_stream};
 
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
 const SHUTDOWN_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
+const MIN_STABLE_CAP: Duration = Duration::from_secs(5);
+const PROBE_PING_CAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayConnState {
@@ -106,17 +111,21 @@ pub(crate) struct HostIdentityStore {
     host_id: HostId,
     host_noise_pk: KeyBytes32,
     identity: Mutex<HostIdentityFile>,
+    host_name_tx: watch::Sender<String>,
 }
 
 impl HostIdentityStore {
     pub(crate) fn new(config_dir: PathBuf, identity: HostIdentityFile) -> Self {
         let host_id = identity.host_id.clone();
         let host_noise_pk = identity.host_noise_pk;
+        let initial_name = identity.host_name.clone().unwrap_or_else(local_hostname);
+        let (host_name_tx, _) = watch::channel(initial_name);
         Self {
             config_dir,
             host_id,
             host_noise_pk,
             identity: Mutex::new(identity),
+            host_name_tx,
         }
     }
 
@@ -150,6 +159,10 @@ impl HostIdentityStore {
             .unwrap_or_else(local_hostname)
     }
 
+    pub(crate) fn subscribe_host_name(&self) -> watch::Receiver<String> {
+        self.host_name_tx.subscribe()
+    }
+
     pub(crate) fn set_host_name(&self, new_name: String) -> Result<String, HostError> {
         validate_host_name(&new_name)?;
         let mut guard = self.lock_identity()?;
@@ -157,11 +170,12 @@ impl HostIdentityStore {
         if guard.host_name.as_deref() == Some(new_name.as_str()) {
             return Ok(previous_name);
         }
-        let prev_opt = guard.host_name.replace(new_name);
+        let prev_opt = guard.host_name.replace(new_name.clone());
         if let Err(err) = guard.save(&self.config_dir) {
             guard.host_name = prev_opt;
             return Err(HostError::Core(err));
         }
+        let _ = self.host_name_tx.send_replace(new_name);
         Ok(previous_name)
     }
 }
@@ -446,6 +460,15 @@ enum PoolCommand {
         client_id: ClientId,
         reply: oneshot::Sender<Result<(), HostError>>,
     },
+    RenameHost {
+        host_name: String,
+        reply: oneshot::Sender<Result<(), HostError>>,
+    },
+    ReconnectWithToken {
+        token: SecretString,
+        reply: oneshot::Sender<Result<(), HostError>>,
+    },
+    ProbeOrReconnect,
     SendControl(HostControlMsg),
     Shutdown {
         notify_clients: Vec<ClientId>,
@@ -459,6 +482,10 @@ pub(crate) struct RelayHandle {
     relay_fp: Option<SpkiFingerprint>,
     access_token: Mutex<SecretString>,
     conn_state: Mutex<RelayConnState>,
+    last_error: Mutex<Option<String>>,
+    reconnect_attempts: AtomicU32,
+    pending_revoke_codes: AtomicBool,
+    unregistered_clients: Mutex<BTreeSet<ClientId>>,
     pending_codes: Mutex<BTreeMap<String, PendingCode>>,
     cmd_tx: mpsc::Sender<PoolCommand>,
     shutdown_tx: watch::Sender<bool>,
@@ -489,6 +516,10 @@ impl RelayHandle {
             relay_fp,
             access_token: Mutex::new(access_token),
             conn_state: Mutex::new(initial_state),
+            last_error: Mutex::new(None),
+            reconnect_attempts: AtomicU32::new(0),
+            pending_revoke_codes: AtomicBool::new(false),
+            unregistered_clients: Mutex::new(BTreeSet::new()),
             pending_codes: Mutex::new(BTreeMap::new()),
             cmd_tx,
             shutdown_tx,
@@ -526,6 +557,54 @@ impl RelayHandle {
     pub(crate) fn set_conn_state(&self, state: RelayConnState) {
         if let Ok(mut guard) = self.conn_state.lock() {
             *guard = state;
+        }
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub(crate) fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = err;
+        }
+    }
+
+    pub(crate) fn reconnect_attempts(&self) -> u32 {
+        self.reconnect_attempts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn inc_reconnect_attempts(&self) {
+        self.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset_reconnect_attempts(&self) {
+        self.reconnect_attempts.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_pending_revoke_codes(&self) {
+        self.pending_revoke_codes.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_pending_revoke_codes(&self) -> bool {
+        self.pending_revoke_codes.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_unregistered_clients(&self, missing: Vec<ClientId>) {
+        if let Ok(mut guard) = self.unregistered_clients.lock() {
+            *guard = missing.into_iter().collect();
+        }
+    }
+
+    pub(crate) fn is_client_unregistered(&self, client_id: &ClientId) -> bool {
+        self.unregistered_clients
+            .lock()
+            .is_ok_and(|guard| guard.contains(client_id))
+    }
+
+    pub(crate) fn clear_client_unregistered(&self, client_id: &ClientId) {
+        if let Ok(mut guard) = self.unregistered_clients.lock() {
+            guard.remove(client_id);
         }
     }
 
@@ -579,10 +658,16 @@ impl RelayHandle {
             .send(PoolCommand::IssueCode { reply: tx })
             .await
             .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| HostError::Core(CoreError::Timeout("waiting for relay code_issued")))?
-            .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(HostError::RelayNotConnected(self.relay_url.to_string())),
+            Err(_) => {
+                drop(self.cmd_tx.try_send(PoolCommand::ProbeOrReconnect));
+                Err(HostError::Core(CoreError::Timeout(
+                    "waiting for relay code_issued",
+                )))
+            }
+        }
     }
 
     pub(crate) async fn request_pair_commit(
@@ -593,14 +678,55 @@ impl RelayHandle {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(PoolCommand::PairCommit {
-                client_id,
+                client_id: client_id.clone(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?;
+        let res = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| HostError::Core(CoreError::Timeout("waiting for relay pair_committed")))?
+            .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?;
+        if res.is_ok() {
+            self.clear_client_unregistered(&client_id);
+        }
+        res
+    }
+
+    pub(crate) async fn request_rename(
+        &self,
+        host_name: String,
+        timeout: Duration,
+    ) -> Result<(), HostError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PoolCommand::RenameHost {
+                host_name,
                 reply: tx,
             })
             .await
             .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?;
         tokio::time::timeout(timeout, rx)
             .await
-            .map_err(|_| HostError::Core(CoreError::Timeout("waiting for relay pair_committed")))?
+            .map_err(|_| HostError::Core(CoreError::Timeout("waiting for relay host_renamed")))?
+            .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?
+    }
+
+    pub(crate) async fn request_reconnect_with_token(
+        &self,
+        token: SecretString,
+        timeout: Duration,
+    ) -> Result<(), HostError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PoolCommand::ReconnectWithToken { token, reply: tx })
+            .await
+            .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| {
+                HostError::Core(CoreError::Timeout("waiting for relay token verification"))
+            })?
             .map_err(|_| HostError::RelayNotConnected(self.relay_url.to_string()))?
     }
 
@@ -755,15 +881,36 @@ impl RelayPool {
         access_token: Option<SecretString>,
         host_name: Option<String>,
     ) -> Result<LoginOutput, HostError> {
-        if let Some(name) = host_name {
-            let _ = self.rename(name)?;
+        if let Some(ref name) = host_name {
+            validate_host_name(name)?;
         }
         if let Some(existing) = self.get_handle(&relay_url) {
-            self.maybe_update_token(&relay_url, &existing, access_token)?;
-            return self.issue_pairing_for_handle(&existing, false).await;
+            return self
+                .login_existing_relay(&existing, access_token, host_name)
+                .await;
         }
-        self.login_new_relay(relay_url, relay_fp, access_token)
+        self.login_new_relay(relay_url, relay_fp, access_token, host_name)
             .await
+    }
+
+    async fn login_existing_relay(
+        self: &Arc<Self>,
+        existing: &Arc<RelayHandle>,
+        access_token: Option<SecretString>,
+        host_name: Option<String>,
+    ) -> Result<LoginOutput, HostError> {
+        let new_token = access_token
+            .filter(|tok| !tok.is_empty())
+            .filter(|tok| !ct_eq_secret_str(tok.expose(), existing.access_token().expose()));
+        if let Some(token) = new_token {
+            existing
+                .request_reconnect_with_token(token, self.config.connect_timeout)
+                .await?;
+        }
+        if let Some(name) = host_name {
+            let _ = self.rename(name).await?;
+        }
+        self.issue_pairing_for_handle(existing, false).await
     }
 
     async fn login_new_relay(
@@ -771,6 +918,7 @@ impl RelayPool {
         relay_url: RelayUrl,
         relay_fp: Option<SpkiFingerprint>,
         access_token: Option<SecretString>,
+        host_name: Option<String>,
     ) -> Result<LoginOutput, HostError> {
         let token = access_token.filter(|tok| !tok.is_empty()).ok_or_else(|| {
             HostError::MissingToken(format!(
@@ -778,9 +926,17 @@ impl RelayPool {
             ))
         })?;
 
+        let mut identity = self.identity.snapshot()?;
+        if let Some(ref name) = host_name {
+            identity.host_name = Some(name.clone());
+        }
         let mut ws = self
-            .open_and_reconcile_new_relay(&relay_url, relay_fp.as_ref(), &token)
+            .open_and_reconcile_new_relay(&relay_url, relay_fp.as_ref(), &token, &identity)
             .await?;
+
+        if let Some(name) = host_name {
+            let _ = self.rename(name).await?;
+        }
 
         let entry = RelayEntry {
             relay_url: relay_url.clone(),
@@ -800,7 +956,7 @@ impl RelayPool {
             )
             .await
         } else {
-            drop(ws.close(None).await);
+            drop(tokio::time::timeout(self.config.heartbeat.pong_timeout, ws.close(None)).await);
             self.get_handle(&relay_url)
                 .ok_or_else(|| HostError::RelayNotConnected(relay_url.to_string()))?
         };
@@ -813,16 +969,17 @@ impl RelayPool {
         relay_url: &RelayUrl,
         relay_fp: Option<&SpkiFingerprint>,
         token: &SecretString,
+        identity: &HostIdentityFile,
     ) -> Result<WsStream, HostError> {
-        let identity = self.identity.snapshot()?;
         let host_name = identity.host_name.clone().unwrap_or_else(local_hostname);
+        let timeout = self.config.connect_timeout;
         let mut ws = match connect_and_register(
             relay_url,
             relay_fp,
             token,
-            &identity,
+            identity,
             self.config.ws_limits,
-            self.config.connect_timeout,
+            timeout,
         )
         .await
         {
@@ -832,25 +989,17 @@ impl RelayPool {
                 return Err(err);
             }
         };
-        if let Err(err) = send_json(
-            &mut ws,
-            &HostControlMsg::Reconcile {
-                active_client_ids: Vec::new(),
-            },
-        )
-        .await
-        {
-            let host_err = HostError::Core(err);
-            self.log_connect_failed(relay_url, 0, &host_err);
-            return Err(host_err);
+        if let Err(err) = send_reconcile(&mut ws, Vec::new(), timeout).await {
+            self.log_connect_failed(relay_url, 0, &err);
+            return Err(err);
         }
         self.log_connected(relay_url, &identity.host_id, &host_name, 0);
         Ok(ws)
     }
 
-    pub(crate) fn rename(&self, host_name: String) -> Result<RenameOutput, HostError> {
+    pub(crate) async fn rename(&self, host_name: String) -> Result<RenameOutput, HostError> {
         let previous_name = self.identity.set_host_name(host_name.clone())?;
-        let synced_relays = self.broadcast_rename(&host_name);
+        let synced_relays = self.broadcast_rename(&host_name).await;
         self.logger.info(
             "host.control",
             "host_renamed",
@@ -863,16 +1012,28 @@ impl RelayPool {
         })
     }
 
-    fn broadcast_rename(&self, host_name: &str) -> usize {
-        self.all_handles()
+    async fn broadcast_rename(&self, host_name: &str) -> usize {
+        let joins = self.spawn_rename_tasks(host_name);
+        let mut synced = 0_usize;
+        for join in joins {
+            synced += usize::from(matches!(join.await, Ok(true)));
+        }
+        synced
+    }
+
+    fn spawn_rename_tasks(&self, host_name: &str) -> Vec<JoinHandle<bool>> {
+        let timeout = self.config.connect_timeout;
+        let connected: Vec<_> = self
+            .all_handles()
             .into_iter()
             .filter(|handle| handle.conn_state() == RelayConnState::Connected)
-            .filter(|handle| {
-                handle.try_send_control(HostControlMsg::RenameHost {
-                    host_name: host_name.to_owned(),
-                })
-            })
-            .count()
+            .collect();
+        let mut joins = Vec::with_capacity(connected.len());
+        for handle in connected {
+            let name = host_name.to_owned();
+            joins.push(tokio::spawn(spawn_single_rename(handle, name, timeout)));
+        }
+        joins
     }
 
     async fn issue_pairing_for_handle(
@@ -880,9 +1041,7 @@ impl RelayPool {
         handle: &Arc<RelayHandle>,
         fingerprint_saved: bool,
     ) -> Result<LoginOutput, HostError> {
-        let issued = handle
-            .request_issue_code(self.config.connect_timeout)
-            .await?;
+        let issued = issue_code_with_retry(handle, self.config.connect_timeout).await?;
         let code_hash_prefix = short_code_hash(&issued.code_hash);
         self.logger.info(
             "host.control",
@@ -966,37 +1125,39 @@ impl RelayPool {
         );
     }
 
-    fn maybe_update_token(
-        &self,
-        relay_url: &RelayUrl,
-        handle: &RelayHandle,
-        access_token: Option<SecretString>,
-    ) -> Result<(), HostError> {
-        let Some(token) = access_token.filter(|tok| !tok.is_empty()) else {
-            return Ok(());
-        };
-        handle.set_access_token(token.clone());
-        self.store.update_relay_token(relay_url, token)
-    }
-
-    fn relay_live_status(&self, url: &RelayUrl, now: i64) -> (String, usize, Option<i64>) {
+    fn relay_live_status(&self, url: &RelayUrl, now: i64) -> RelayLiveInfo {
         let Some(handle) = self.get_handle(url) else {
-            return (RelayConnState::Disconnected.as_str().to_owned(), 0, None);
+            return RelayLiveInfo {
+                state: RelayConnState::Disconnected.as_str().to_owned(),
+                pending_codes: 0,
+                next_code_exp: None,
+                last_error: None,
+                reconnect_attempts: 0,
+            };
         };
-        let (count, next_exp) = handle.pending_code_stats(now);
-        (handle.conn_state().as_str().to_owned(), count, next_exp)
+        let (pending_codes, next_code_exp) = handle.pending_code_stats(now);
+        RelayLiveInfo {
+            state: handle.conn_state().as_str().to_owned(),
+            pending_codes,
+            next_code_exp,
+            last_error: handle.last_error(),
+            reconnect_attempts: handle.reconnect_attempts(),
+        }
     }
 
     fn append_client_statuses(
         &self,
         url: &RelayUrl,
+        handle: Option<&Arc<RelayHandle>>,
         entry_clients: BTreeMap<ClientId, AuthorizedClient>,
         out: &mut Vec<ClientStatusView>,
     ) {
         for client in entry_clients.into_values() {
             let (active_streams, connected_since) =
                 self.active_streams.stats_for(url, &client.client_id);
-            let state = client_state_str(active_streams).to_owned();
+            let is_unregistered =
+                handle.is_some_and(|h| h.is_client_unregistered(&client.client_id));
+            let state = client_state_str(active_streams, is_unregistered).to_owned();
             out.push(ClientStatusView {
                 client_id: client.client_id,
                 client_name: client.client_name,
@@ -1016,15 +1177,18 @@ impl RelayPool {
         let mut clients = Vec::new();
 
         for (url, entry) in snapshot.relays {
-            let (state, pending_codes, next_code_exp) = self.relay_live_status(&url, now);
+            let live = self.relay_live_status(&url, now);
+            let handle = self.get_handle(&url);
             relays.push(RelayStatusView {
                 relay_url: url.clone(),
-                state,
+                state: live.state,
                 relay_fp: entry.relay_fp,
-                pending_codes,
-                next_code_exp,
+                pending_codes: live.pending_codes,
+                next_code_exp: live.next_code_exp,
+                last_error: live.last_error,
+                reconnect_attempts: live.reconnect_attempts,
             });
-            self.append_client_statuses(&url, entry.clients, &mut clients);
+            self.append_client_statuses(&url, handle.as_ref(), entry.clients, &mut clients);
         }
         Ok(StatusSnapshot {
             host_id: self.identity.host_id(),
@@ -1045,6 +1209,7 @@ impl RelayPool {
             .iter()
             .filter_map(|url| self.get_handle(url))
         {
+            handle.clear_client_unregistered(client_id);
             handle.send_control_nowait(HostControlMsg::RevokeClient {
                 client_id: client_id.clone(),
             });
@@ -1101,8 +1266,7 @@ impl RelayPool {
         };
         let mut codes = 0_usize;
         for handle in targets {
-            codes += handle.clear_pending_codes();
-            handle.send_control_nowait(HostControlMsg::RevokeAllCodes);
+            codes += revoke_handle_codes(&handle);
         }
         let summary = RevokeSummary {
             clients: 0,
@@ -1150,6 +1314,28 @@ impl RelayPool {
     }
 }
 
+struct RelayLiveInfo {
+    state: String,
+    pending_codes: usize,
+    next_code_exp: Option<i64>,
+    last_error: Option<String>,
+    reconnect_attempts: u32,
+}
+
+async fn send_reconcile(
+    ws: &mut WsStream,
+    active_client_ids: Vec<ClientId>,
+    timeout: Duration,
+) -> Result<(), HostError> {
+    send_json_timeout(
+        ws,
+        &HostControlMsg::Reconcile { active_client_ids },
+        timeout,
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn connect_and_register(
     relay_url: &RelayUrl,
     relay_fp: Option<&SpkiFingerprint>,
@@ -1162,7 +1348,7 @@ pub(crate) async fn connect_and_register(
     let challenge: ServerControlMsg = recv_json(&mut ws, timeout).await?;
     let nonce_raw = match challenge {
         ServerControlMsg::Challenge { nonce } => nonce,
-        ServerControlMsg::Error { code, message } => {
+        ServerControlMsg::Error { code, message, .. } => {
             return Err(HostError::Core(CoreError::protocol(code, message)));
         }
         _ => {
@@ -1181,11 +1367,11 @@ pub(crate) async fn connect_and_register(
         sig: b64url_encode(&sig_bytes),
         host_name: Some(host_name),
     };
-    send_json(&mut ws, &register).await?;
+    send_json_timeout(&mut ws, &register, timeout).await?;
     let response: ServerControlMsg = recv_json(&mut ws, timeout).await?;
     match response {
         ServerControlMsg::Registered => Ok(ws),
-        ServerControlMsg::Error { code, message } => {
+        ServerControlMsg::Error { code, message, .. } => {
             Err(HostError::Core(CoreError::protocol(code, message)))
         }
         _ => Err(HostError::Core(CoreError::InvalidFrame(
@@ -1204,9 +1390,10 @@ pub(crate) async fn connect_host_stream(
 ) -> Result<WsStream, HostError> {
     let path = host_stream_path(stream_id);
     let mut ws = connect_wss(relay_url, &path, relay_fp, limits, timeout).await?;
-    send_json(
+    send_json_timeout(
         &mut ws,
         &HostStreamMsg::HostStreamAuth { host_stream_token },
+        timeout,
     )
     .await?;
     let reply: HostStreamServerMsg = recv_json(&mut ws, timeout).await?;
@@ -1220,6 +1407,8 @@ pub(crate) async fn connect_host_stream(
 
 enum SessionOutcome {
     Reconnect(&'static str),
+    ReconnectWithBackoff(&'static str),
+    ReplacedWs(Box<WsStream>),
     Shutdown(&'static str),
 }
 
@@ -1231,29 +1420,28 @@ async fn run_relay_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff = pool.config.reconnect_initial;
+    let min_stable = pool
+        .config
+        .reconnect_initial
+        .saturating_mul(5)
+        .min(MIN_STABLE_CAP);
     let mut pending_issue: Option<oneshot::Sender<Result<IssuedCode, HostError>>> = None;
 
-    loop {
-        if *shutdown_rx.borrow() {
+    while !*shutdown_rx.borrow() {
+        let Some(skip_immediate) = run_current_ws_chain(
+            &pool,
+            &handle,
+            &mut current_ws,
+            &mut cmd_rx,
+            &mut shutdown_rx,
+            &mut pending_issue,
+            min_stable,
+            &mut backoff,
+        )
+        .await
+        else {
             break;
-        }
-        if let Some(ws) = current_ws.take() {
-            handle.set_conn_state(RelayConnState::Connected);
-            backoff = pool.config.reconnect_initial;
-            let outcome = Box::pin(run_connected_session(
-                &pool,
-                &handle,
-                *ws,
-                &mut cmd_rx,
-                &mut shutdown_rx,
-                pending_issue.take(),
-            ))
-            .await;
-            match outcome {
-                SessionOutcome::Shutdown(_) => break,
-                SessionOutcome::Reconnect(_) => handle.set_conn_state(RelayConnState::Reconnecting),
-            }
-        }
+        };
         if *shutdown_rx.borrow() {
             break;
         }
@@ -1261,6 +1449,7 @@ async fn run_relay_loop(
             &pool,
             &handle,
             &mut backoff,
+            skip_immediate,
             &mut cmd_rx,
             &mut shutdown_rx,
         ))
@@ -1276,6 +1465,94 @@ async fn run_relay_loop(
     handle.set_conn_state(RelayConnState::Disconnected);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Coordinates active WS replacement chain"
+)]
+async fn run_current_ws_chain(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+    current_ws: &mut Option<Box<WsStream>>,
+    cmd_rx: &mut mpsc::Receiver<PoolCommand>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    pending_issue: &mut Option<oneshot::Sender<Result<IssuedCode, HostError>>>,
+    min_stable: Duration,
+    backoff: &mut Duration,
+) -> Option<bool> {
+    while let Some(ws) = current_ws.take() {
+        match run_loop_session(
+            pool,
+            handle,
+            *ws,
+            cmd_rx,
+            shutdown_rx,
+            pending_issue.take(),
+            min_stable,
+            backoff,
+        )
+        .await
+        {
+            LoopStep::Shutdown => return None,
+            LoopStep::ReplacedWs(new_ws) => *current_ws = Some(new_ws),
+            LoopStep::NeedReconnect(skip) => return Some(skip),
+        }
+    }
+    Some(false)
+}
+
+enum LoopStep {
+    Shutdown,
+    ReplacedWs(Box<WsStream>),
+    NeedReconnect(bool),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Relay session step coordinates loop state"
+)]
+async fn run_loop_session(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+    ws: WsStream,
+    cmd_rx: &mut mpsc::Receiver<PoolCommand>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    pending_issue: Option<oneshot::Sender<Result<IssuedCode, HostError>>>,
+    min_stable: Duration,
+    backoff: &mut Duration,
+) -> LoopStep {
+    handle.set_conn_state(RelayConnState::Connected);
+    handle.set_last_error(None);
+    handle.reset_reconnect_attempts();
+    let started = Instant::now();
+    let outcome = Box::pin(run_connected_session(
+        pool,
+        handle,
+        ws,
+        cmd_rx,
+        shutdown_rx,
+        pending_issue,
+    ))
+    .await;
+    if started.elapsed() >= min_stable {
+        *backoff = pool.config.reconnect_initial;
+    }
+    match outcome {
+        SessionOutcome::Shutdown(_) => LoopStep::Shutdown,
+        SessionOutcome::ReplacedWs(new_ws) => {
+            *backoff = pool.config.reconnect_initial;
+            LoopStep::ReplacedWs(new_ws)
+        }
+        SessionOutcome::Reconnect(_) => {
+            handle.set_conn_state(RelayConnState::Reconnecting);
+            LoopStep::NeedReconnect(false)
+        }
+        SessionOutcome::ReconnectWithBackoff(_) => {
+            handle.set_conn_state(RelayConnState::Reconnecting);
+            LoopStep::NeedReconnect(true)
+        }
+    }
+}
+
 enum ReconnectOutcome {
     Connected(
         Box<WsStream>,
@@ -1284,26 +1561,30 @@ enum ReconnectOutcome {
     Shutdown,
 }
 
-async fn attempt_connect_and_reconcile(
+async fn attempt_connect_and_reconcile_with_token(
     pool: &Arc<RelayPool>,
     handle: &Arc<RelayHandle>,
+    token: &SecretString,
 ) -> Result<Box<WsStream>, HostError> {
-    let token = handle.access_token();
     let fp = handle.relay_fp();
     let identity = pool.identity.snapshot()?;
     let host_name = identity.host_name.clone().unwrap_or_else(local_hostname);
+    let timeout = pool.config.connect_timeout;
     let mut ws = connect_and_register(
         handle.relay_url(),
         fp.as_ref(),
-        &token,
+        token,
         &identity,
         pool.config.ws_limits,
-        pool.config.connect_timeout,
+        timeout,
     )
     .await?;
     let active_client_ids = pool.store.active_client_ids(handle.relay_url())?;
     let reconciled_clients = active_client_ids.len();
-    send_json(&mut ws, &HostControlMsg::Reconcile { active_client_ids }).await?;
+    send_reconcile(&mut ws, active_client_ids, timeout).await?;
+    if handle.take_pending_revoke_codes() {
+        drop(send_json_timeout(&mut ws, &HostControlMsg::RevokeAllCodes, timeout).await);
+    }
     pool.log_connected(
         handle.relay_url(),
         &identity.host_id,
@@ -1313,15 +1594,99 @@ async fn attempt_connect_and_reconcile(
     Ok(Box::new(ws))
 }
 
+async fn attempt_connect_and_reconcile(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+) -> Result<Box<WsStream>, HostError> {
+    let token = handle.access_token();
+    attempt_connect_and_reconcile_with_token(pool, handle, &token).await
+}
+
+fn record_missing_clients(pool: &RelayPool, handle: &RelayHandle, missing: Vec<ClientId>) {
+    if !missing.is_empty() {
+        let count = missing.len();
+        pool.logger().warn(
+            "host.control",
+            "reconcile_missing_clients",
+            &[("relay", handle.relay_url()), ("count", &count)],
+        );
+    }
+    handle.set_unregistered_clients(missing);
+}
+
+enum CancellableConnect {
+    Connected(Box<WsStream>),
+    Failed(HostError),
+    Shutdown,
+}
+
+async fn cancellable_connect(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+    cmd_rx: &mut mpsc::Receiver<PoolCommand>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> CancellableConnect {
+    let fut = attempt_connect_and_reconcile(pool, handle);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return CancellableConnect::Shutdown;
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                if handle_cmd_during_connect(cmd) {
+                    return CancellableConnect::Shutdown;
+                }
+            }
+            res = &mut fut => {
+                return match res {
+                    Ok(ws) => CancellableConnect::Connected(ws),
+                    Err(err) => CancellableConnect::Failed(err),
+                };
+            }
+        }
+    }
+}
+
+fn handle_cmd_during_connect(cmd: Option<PoolCommand>) -> bool {
+    match cmd {
+        None => true,
+        Some(PoolCommand::Shutdown { done, .. }) => {
+            let _sent = done.send(());
+            true
+        }
+        Some(PoolCommand::IssueCode { reply }) => {
+            drop(reply.send(Err(HostError::Daemon(
+                "relay reconnect in progress".to_owned(),
+            ))));
+            false
+        }
+        Some(
+            PoolCommand::PairCommit { reply, .. }
+            | PoolCommand::RenameHost { reply, .. }
+            | PoolCommand::ReconnectWithToken { reply, .. },
+        ) => {
+            drop(reply.send(Err(HostError::Daemon(
+                "relay reconnect in progress".to_owned(),
+            ))));
+            false
+        }
+        Some(PoolCommand::ProbeOrReconnect | PoolCommand::SendControl(_)) => false,
+    }
+}
+
 async fn wait_and_reconnect(
     pool: &Arc<RelayPool>,
     handle: &Arc<RelayHandle>,
     backoff: &mut Duration,
+    skip_immediate: bool,
     cmd_rx: &mut mpsc::Receiver<PoolCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ReconnectOutcome {
     handle.set_conn_state(RelayConnState::Reconnecting);
-    let mut first_attempt = true;
+    let mut first_attempt = !skip_immediate;
     loop {
         let delay = if first_attempt {
             first_attempt = false;
@@ -1329,43 +1694,73 @@ async fn wait_and_reconnect(
         } else {
             jittered_delay(*backoff, pool.config.reconnect_max)
         };
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
+        match wait_backoff_delay(pool, handle, delay, cmd_rx, shutdown_rx).await {
+            BackoffWait::TimerFired => {}
+            BackoffWait::Outcome(outcome) => return outcome,
+        }
+        match cancellable_connect(pool, handle, cmd_rx, shutdown_rx).await {
+            CancellableConnect::Connected(ws) => return ReconnectOutcome::Connected(ws, None),
+            CancellableConnect::Shutdown => return ReconnectOutcome::Shutdown,
+            CancellableConnect::Failed(err) => record_connect_failure(pool, handle, backoff, &err),
+        }
+    }
+}
 
+enum BackoffWait {
+    TimerFired,
+    Outcome(ReconnectOutcome),
+}
+
+async fn wait_backoff_delay(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+    delay: Duration,
+    cmd_rx: &mut mpsc::Receiver<PoolCommand>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> BackoffWait {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    return ReconnectOutcome::Shutdown;
+                    return BackoffWait::Outcome(ReconnectOutcome::Shutdown);
                 }
             }
             cmd = cmd_rx.recv() => {
                 match handle_disconnected_cmd(pool, handle, cmd).await {
                     DisconnectedCmdAction::Continue => {}
                     DisconnectedCmdAction::Connected(ws, reply) => {
-                        return ReconnectOutcome::Connected(ws, Some(reply));
+                        return BackoffWait::Outcome(ReconnectOutcome::Connected(ws, reply));
                     }
-                    DisconnectedCmdAction::Shutdown => return ReconnectOutcome::Shutdown,
-                }
-            }
-            () = &mut sleep => {
-                match attempt_connect_and_reconcile(pool, handle).await {
-                    Ok(ws) => return ReconnectOutcome::Connected(ws, None),
-                    Err(err) => {
-                        let next_backoff = backoff.saturating_mul(2).min(pool.config.reconnect_max);
-                        pool.log_connect_failed(handle.relay_url(), next_backoff.as_millis(), &err);
-                        *backoff = next_backoff;
+                    DisconnectedCmdAction::Shutdown => {
+                        return BackoffWait::Outcome(ReconnectOutcome::Shutdown);
                     }
                 }
             }
+            () = &mut sleep => return BackoffWait::TimerFired,
         }
     }
+}
+
+fn record_connect_failure(
+    pool: &Arc<RelayPool>,
+    handle: &RelayHandle,
+    backoff: &mut Duration,
+    err: &HostError,
+) {
+    let next_backoff = backoff.saturating_mul(2).min(pool.config.reconnect_max);
+    handle.inc_reconnect_attempts();
+    handle.set_last_error(Some(err.to_string()));
+    pool.log_connect_failed(handle.relay_url(), next_backoff.as_millis(), err);
+    *backoff = next_backoff;
 }
 
 enum DisconnectedCmdAction {
     Continue,
     Connected(
         Box<WsStream>,
-        oneshot::Sender<Result<IssuedCode, HostError>>,
+        Option<oneshot::Sender<Result<IssuedCode, HostError>>>,
     ),
     Shutdown,
 }
@@ -1383,27 +1778,61 @@ async fn handle_disconnected_cmd(
         }
         Some(PoolCommand::IssueCode { reply }) => {
             match attempt_connect_and_reconcile(pool, handle).await {
-                Ok(ws) => DisconnectedCmdAction::Connected(ws, reply),
+                Ok(ws) => DisconnectedCmdAction::Connected(ws, Some(reply)),
                 Err(err) => {
+                    handle.set_last_error(Some(err.to_string()));
                     pool.log_connect_failed(handle.relay_url(), 0, &err);
                     drop(reply.send(Err(err)));
                     DisconnectedCmdAction::Continue
                 }
             }
         }
-        Some(PoolCommand::PairCommit { reply, .. }) => {
+        Some(PoolCommand::ReconnectWithToken { token, reply }) => {
+            handle_disconnected_token_reconnect(pool, handle, token, reply).await
+        }
+        Some(PoolCommand::PairCommit { reply, .. } | PoolCommand::RenameHost { reply, .. }) => {
             drop(reply.send(Err(HostError::RelayNotConnected(
                 handle.relay_url().to_string(),
             ))));
             DisconnectedCmdAction::Continue
         }
-        Some(PoolCommand::SendControl(_)) => DisconnectedCmdAction::Continue,
+        Some(PoolCommand::ProbeOrReconnect | PoolCommand::SendControl(_)) => {
+            DisconnectedCmdAction::Continue
+        }
+    }
+}
+
+async fn handle_disconnected_token_reconnect(
+    pool: &Arc<RelayPool>,
+    handle: &Arc<RelayHandle>,
+    token: SecretString,
+    reply: oneshot::Sender<Result<(), HostError>>,
+) -> DisconnectedCmdAction {
+    match attempt_connect_and_reconcile_with_token(pool, handle, &token).await {
+        Ok(ws) => {
+            if let Err(err) = pool
+                .store
+                .update_relay_token(handle.relay_url(), token.clone())
+            {
+                drop(reply.send(Err(err)));
+                return DisconnectedCmdAction::Continue;
+            }
+            handle.set_access_token(token);
+            drop(reply.send(Ok(())));
+            DisconnectedCmdAction::Connected(ws, None)
+        }
+        Err(err) => {
+            handle.set_last_error(Some(err.to_string()));
+            drop(reply.send(Err(err)));
+            DisconnectedCmdAction::Continue
+        }
     }
 }
 
 struct SessionWaiters {
     issue: VecDeque<oneshot::Sender<Result<IssuedCode, HostError>>>,
     commit: BTreeMap<ClientId, oneshot::Sender<Result<(), HostError>>>,
+    rename: VecDeque<oneshot::Sender<Result<(), HostError>>>,
 }
 
 impl SessionWaiters {
@@ -1411,6 +1840,7 @@ impl SessionWaiters {
         Self {
             issue: VecDeque::new(),
             commit: BTreeMap::new(),
+            rename: VecDeque::new(),
         }
     }
 
@@ -1419,6 +1849,9 @@ impl SessionWaiters {
             drop(tx.send(Err(HostError::RelayNotConnected(relay_url.to_string()))));
         }
         for tx in self.commit.into_values() {
+            drop(tx.send(Err(HostError::RelayNotConnected(relay_url.to_string()))));
+        }
+        for tx in self.rename {
             drop(tx.send(Err(HostError::RelayNotConnected(relay_url.to_string()))));
         }
     }
@@ -1452,16 +1885,29 @@ async fn run_connected_session(
         match connected_step_select(&mut ctx, cmd_rx, shutdown_rx).await {
             ConnectedCmdAction::Continue => {}
             ConnectedCmdAction::Reconnect(reason) => break SessionOutcome::Reconnect(reason),
+            ConnectedCmdAction::ReconnectWithBackoff(reason) => {
+                break SessionOutcome::ReconnectWithBackoff(reason);
+            }
+            ConnectedCmdAction::ReplacedWs(new_ws) => {
+                break SessionOutcome::ReplacedWs(new_ws);
+            }
             ConnectedCmdAction::Shutdown(reason) => break SessionOutcome::Shutdown(reason),
         }
     };
 
     waiters.fail_all(handle.relay_url());
-    match outcome {
-        SessionOutcome::Reconnect(reason) => log_control_disconnected(pool, handle, reason, false),
-        SessionOutcome::Shutdown(reason) => log_control_disconnected(pool, handle, reason, true),
-    }
+    log_session_outcome(pool, handle, &outcome);
     outcome
+}
+
+fn log_session_outcome(pool: &RelayPool, handle: &RelayHandle, outcome: &SessionOutcome) {
+    match outcome {
+        SessionOutcome::Reconnect(reason) | SessionOutcome::ReconnectWithBackoff(reason) => {
+            log_control_disconnected(pool, handle, reason, false);
+        }
+        SessionOutcome::Shutdown(reason) => log_control_disconnected(pool, handle, reason, true),
+        SessionOutcome::ReplacedWs(_) => {}
+    }
 }
 
 fn log_control_disconnected(
@@ -1529,7 +1975,7 @@ async fn connected_step_select(
         }
         frame = ctx.ws.next() => handle_ws_frame(ctx, frame).await,
         cmd = cmd_rx.recv() => {
-            handle_connected_cmd(ctx.ws, ctx.waiters, cmd, ctx.write_timeout).await
+            handle_connected_cmd(ctx, cmd).await
         }
     }
 }
@@ -1554,58 +2000,133 @@ async fn handle_control_heartbeat(
 enum ConnectedCmdAction {
     Continue,
     Reconnect(&'static str),
+    ReconnectWithBackoff(&'static str),
+    ReplacedWs(Box<WsStream>),
     Shutdown(&'static str),
 }
 
 async fn handle_connected_cmd(
-    ws: &mut WsStream,
-    waiters: &mut SessionWaiters,
+    ctx: &mut ConnectedStepCtx<'_>,
     cmd: Option<PoolCommand>,
-    write_timeout: Duration,
 ) -> ConnectedCmdAction {
-    match cmd {
-        None => {
-            close_ws_bounded(ws, write_timeout).await;
-            ConnectedCmdAction::Shutdown("shutdown")
+    let write_timeout = ctx.write_timeout;
+    let Some(command) = cmd else {
+        close_ws_bounded(ctx.ws, write_timeout).await;
+        return ConnectedCmdAction::Shutdown("shutdown");
+    };
+    match command {
+        PoolCommand::IssueCode { reply } => send_issue_code_cmd(ctx, reply).await,
+        PoolCommand::PairCommit { client_id, reply } => {
+            send_pair_commit_cmd(ctx, client_id, reply).await
         }
-        Some(PoolCommand::IssueCode { reply }) => {
-            if !send_json_bounded(ws, &HostControlMsg::IssueCode, write_timeout).await {
-                drop(reply.send(Err(HostError::Daemon(
-                    "failed to send issue_code on control websocket".to_owned(),
-                ))));
-                return ConnectedCmdAction::Reconnect("control_send_failed");
+        PoolCommand::RenameHost { host_name, reply } => {
+            send_rename_host_cmd(ctx, host_name, reply).await
+        }
+        PoolCommand::ReconnectWithToken { token, reply } => {
+            handle_connected_token_reconnect(ctx, token, reply).await
+        }
+        PoolCommand::ProbeOrReconnect => trigger_control_probe(ctx).await,
+        PoolCommand::SendControl(msg) => {
+            if send_json_bounded(ctx.ws, &msg, write_timeout).await {
+                ConnectedCmdAction::Continue
+            } else {
+                ConnectedCmdAction::Reconnect("control_send_failed")
             }
-            waiters.issue.push_back(reply);
-            ConnectedCmdAction::Continue
         }
-        Some(PoolCommand::PairCommit { client_id, reply }) => {
-            let msg = HostControlMsg::PairCommit {
-                client_id: client_id.clone(),
-            };
-            if !send_json_bounded(ws, &msg, write_timeout).await {
-                drop(reply.send(Err(HostError::Daemon(
-                    "failed to send pair_commit on control websocket".to_owned(),
-                ))));
-                return ConnectedCmdAction::Reconnect("control_send_failed");
-            }
-            waiters.commit.insert(client_id, reply);
-            ConnectedCmdAction::Continue
-        }
-        Some(PoolCommand::SendControl(msg)) => {
-            if !send_json_bounded(ws, &msg, write_timeout).await {
-                return ConnectedCmdAction::Reconnect("control_send_failed");
-            }
-            ConnectedCmdAction::Continue
-        }
-        Some(PoolCommand::Shutdown {
+        PoolCommand::Shutdown {
             notify_clients,
             revoke_codes,
             done,
-        }) => {
-            send_shutdown_notifications(ws, notify_clients, revoke_codes, write_timeout).await;
-            close_ws_bounded(ws, write_timeout).await;
+        } => {
+            send_shutdown_notifications(ctx.ws, notify_clients, revoke_codes, write_timeout).await;
+            close_ws_bounded(ctx.ws, write_timeout).await;
             let _sent = done.send(());
             ConnectedCmdAction::Shutdown("shutdown")
+        }
+    }
+}
+
+async fn send_issue_code_cmd(
+    ctx: &mut ConnectedStepCtx<'_>,
+    reply: oneshot::Sender<Result<IssuedCode, HostError>>,
+) -> ConnectedCmdAction {
+    if !send_json_bounded(ctx.ws, &HostControlMsg::IssueCode, ctx.write_timeout).await {
+        drop(reply.send(Err(HostError::Daemon(
+            "failed to send issue_code on control websocket".to_owned(),
+        ))));
+        return ConnectedCmdAction::Reconnect("control_send_failed");
+    }
+    ctx.waiters.issue.push_back(reply);
+    ConnectedCmdAction::Continue
+}
+
+async fn send_pair_commit_cmd(
+    ctx: &mut ConnectedStepCtx<'_>,
+    client_id: ClientId,
+    reply: oneshot::Sender<Result<(), HostError>>,
+) -> ConnectedCmdAction {
+    let msg = HostControlMsg::PairCommit {
+        client_id: client_id.clone(),
+    };
+    if !send_json_bounded(ctx.ws, &msg, ctx.write_timeout).await {
+        drop(reply.send(Err(HostError::Daemon(
+            "failed to send pair_commit on control websocket".to_owned(),
+        ))));
+        return ConnectedCmdAction::Reconnect("control_send_failed");
+    }
+    ctx.waiters.commit.insert(client_id, reply);
+    ConnectedCmdAction::Continue
+}
+
+async fn send_rename_host_cmd(
+    ctx: &mut ConnectedStepCtx<'_>,
+    host_name: String,
+    reply: oneshot::Sender<Result<(), HostError>>,
+) -> ConnectedCmdAction {
+    let msg = HostControlMsg::RenameHost { host_name };
+    if !send_json_bounded(ctx.ws, &msg, ctx.write_timeout).await {
+        drop(reply.send(Err(HostError::Daemon(
+            "failed to send rename_host on control websocket".to_owned(),
+        ))));
+        return ConnectedCmdAction::Reconnect("control_send_failed");
+    }
+    ctx.waiters.rename.push_back(reply);
+    ConnectedCmdAction::Continue
+}
+
+async fn trigger_control_probe(ctx: &mut ConnectedStepCtx<'_>) -> ConnectedCmdAction {
+    let probe_timeout = ctx.write_timeout.min(PROBE_PING_CAP);
+    if ctx.heartbeat.trigger_probe(probe_timeout)
+        && !send_ws_bounded(ctx.ws, Message::Ping(Bytes::new()), probe_timeout).await
+    {
+        return ConnectedCmdAction::Reconnect("probe_send_failed");
+    }
+    ConnectedCmdAction::Continue
+}
+
+async fn handle_connected_token_reconnect(
+    ctx: &mut ConnectedStepCtx<'_>,
+    token: SecretString,
+    reply: oneshot::Sender<Result<(), HostError>>,
+) -> ConnectedCmdAction {
+    match attempt_connect_and_reconcile_with_token(ctx.pool, ctx.handle, &token).await {
+        Ok(new_ws) => {
+            if let Err(err) = ctx
+                .pool
+                .store
+                .update_relay_token(ctx.handle.relay_url(), token.clone())
+            {
+                drop(reply.send(Err(err)));
+                return ConnectedCmdAction::Continue;
+            }
+            ctx.handle.set_access_token(token);
+            close_ws_bounded(ctx.ws, ctx.write_timeout).await;
+            drop(reply.send(Ok(())));
+            ConnectedCmdAction::ReplacedWs(new_ws)
+        }
+        Err(err) => {
+            drop(reply.send(Err(err)));
+            ConnectedCmdAction::Continue
         }
     }
 }
@@ -1655,6 +2176,12 @@ async fn handle_ws_frame(
             ctx.heartbeat.on_pong();
             ConnectedCmdAction::Continue
         }
+        Message::Close(Some(cf)) if cf.code == CloseCode::Library(WS_CLOSE_SESSION_REPLACED) => {
+            ctx.handle.set_last_error(Some(
+                "control session replaced by another daemon".to_owned(),
+            ));
+            ConnectedCmdAction::ReconnectWithBackoff("session_replaced")
+        }
         Message::Close(_) => ConnectedCmdAction::Reconnect("ws_closed"),
         Message::Binary(_) | Message::Frame(_) => {
             ConnectedCmdAction::Reconnect("unexpected_ws_frame")
@@ -1667,10 +2194,7 @@ async fn send_json_bounded(
     msg: &HostControlMsg,
     write_timeout: Duration,
 ) -> bool {
-    matches!(
-        tokio::time::timeout(write_timeout, send_json(ws, msg)).await,
-        Ok(Ok(()))
-    )
+    send_json_timeout(ws, msg, write_timeout).await.is_ok()
 }
 
 async fn send_ws_bounded(ws: &mut WsStream, msg: Message, write_timeout: Duration) -> bool {
@@ -1682,6 +2206,33 @@ async fn send_ws_bounded(ws: &mut WsStream, msg: Message, write_timeout: Duratio
 
 async fn close_ws_bounded(ws: &mut WsStream, write_timeout: Duration) {
     drop(tokio::time::timeout(write_timeout, ws.close(None)).await);
+}
+
+fn deliver_live_issue(
+    waiters: &mut SessionWaiters,
+    code: SecretString,
+    code_hash: String,
+    exp: i64,
+) {
+    while let Some(tx) = waiters.issue.pop_front() {
+        if !tx.is_closed() {
+            drop(tx.send(Ok(IssuedCode {
+                code,
+                code_hash,
+                exp,
+            })));
+            return;
+        }
+    }
+}
+
+fn deliver_live_rename(waiters: &mut SessionWaiters, res: Result<(), HostError>) {
+    while let Some(tx) = waiters.rename.pop_front() {
+        if !tx.is_closed() {
+            drop(tx.send(res));
+            return;
+        }
+    }
 }
 
 fn handle_control_text(
@@ -1698,19 +2249,15 @@ fn handle_control_text(
             code,
             code_hash,
             exp,
-        } => {
-            if let Some(tx) = waiters.issue.pop_front() {
-                drop(tx.send(Ok(IssuedCode {
-                    code,
-                    code_hash,
-                    exp,
-                })));
-            }
-        }
+        } => deliver_live_issue(waiters, code, code_hash, exp),
         ServerControlMsg::PairCommitted { client_id } => {
             if let Some(tx) = waiters.commit.remove(&client_id) {
                 drop(tx.send(Ok(())));
             }
+        }
+        ServerControlMsg::HostRenamed { .. } => deliver_live_rename(waiters, Ok(())),
+        ServerControlMsg::Reconciled { missing_client_ids } => {
+            record_missing_clients(pool, handle, missing_client_ids);
         }
         ServerControlMsg::OpenStream {
             stream_id,
@@ -1731,16 +2278,47 @@ fn handle_control_text(
                 },
             );
         }
-        ServerControlMsg::Error { code, message } => {
-            route_control_error(waiters, code, message);
+        ServerControlMsg::Error {
+            code,
+            message,
+            client_id,
+        } => {
+            route_control_error(waiters, code, message, client_id.as_ref());
         }
         ServerControlMsg::Challenge { .. } | ServerControlMsg::Registered => {}
     }
     true
 }
 
-fn route_control_error(waiters: &mut SessionWaiters, code: ErrorCode, message: String) {
+fn deliver_live_issue_err(
+    queue: &mut VecDeque<oneshot::Sender<Result<IssuedCode, HostError>>>,
+    err: HostError,
+) {
+    while let Some(tx) = queue.pop_front() {
+        if !tx.is_closed() {
+            drop(tx.send(Err(err)));
+            return;
+        }
+    }
+}
+
+fn route_control_error(
+    waiters: &mut SessionWaiters,
+    code: ErrorCode,
+    message: String,
+    client_id: Option<&ClientId>,
+) {
     let err = HostError::Core(CoreError::protocol(code, message));
+    if let Some(cid) = client_id
+        && let Some(tx) = waiters.commit.remove(cid)
+    {
+        drop(tx.send(Err(err)));
+        return;
+    }
+    if code == ErrorCode::AuthFailed && waiters.rename.iter().any(|tx| !tx.is_closed()) {
+        deliver_live_rename(waiters, Err(err));
+        return;
+    }
     let prefer_commit = matches!(
         code,
         ErrorCode::ClientRevoked | ErrorCode::CodeInvalid | ErrorCode::CodeExpired
@@ -1750,18 +2328,10 @@ fn route_control_error(waiters: &mut SessionWaiters, code: ErrorCode, message: S
             drop(tx.send(Err(err)));
             return;
         }
-        if let Some(tx) = waiters.issue.pop_front() {
-            drop(tx.send(Err(err)));
-        }
+        deliver_live_issue_err(&mut waiters.issue, err);
         return;
     }
-    if let Some(tx) = waiters.issue.pop_front() {
-        drop(tx.send(Err(err)));
-        return;
-    }
-    if let Some((_, tx)) = waiters.commit.pop_first() {
-        drop(tx.send(Err(err)));
-    }
+    deliver_live_issue_err(&mut waiters.issue, err);
 }
 
 struct OpenStreamEvent {
@@ -1824,13 +2394,51 @@ fn stream_kind_str(kind: StreamKind) -> &'static str {
     }
 }
 
+fn revoke_handle_codes(handle: &RelayHandle) -> usize {
+    let codes = handle.clear_pending_codes();
+    let disconnected = handle.conn_state() != RelayConnState::Connected;
+    if disconnected || !handle.try_send_control(HostControlMsg::RevokeAllCodes) {
+        handle.mark_pending_revoke_codes();
+    }
+    codes
+}
+
+async fn spawn_single_rename(handle: Arc<RelayHandle>, name: String, timeout: Duration) -> bool {
+    handle.request_rename(name, timeout).await.is_ok()
+}
+
+async fn issue_code_with_retry(
+    handle: &RelayHandle,
+    timeout: Duration,
+) -> Result<IssuedCode, HostError> {
+    let deadline = Instant::now() + timeout;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let err = match handle.request_issue_code(remaining).await {
+            Ok(issued) => return Ok(issued),
+            Err(err) => err,
+        };
+        if !can_retry_issue_code(handle, &err) {
+            return Err(err);
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+    }
+    Err(HostError::RelayNotConnected(handle.relay_url().to_string()))
+}
+
+fn can_retry_issue_code(handle: &RelayHandle, err: &HostError) -> bool {
+    handle.conn_state() != RelayConnState::Disconnected
+        && matches!(err, HostError::RelayNotConnected(_) | HostError::Daemon(_))
+}
+
 fn short_code_hash(code_hash: &str) -> &str {
     code_hash.get(..12).unwrap_or(code_hash)
 }
 
-fn client_state_str(active_streams: usize) -> &'static str {
+fn client_state_str(active_streams: usize, is_unregistered: bool) -> &'static str {
     if active_streams > 0 {
         "connected"
+    } else if is_unregistered {
+        "unregistered"
     } else {
         "offline"
     }

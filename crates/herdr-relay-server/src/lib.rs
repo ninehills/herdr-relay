@@ -11,6 +11,7 @@ pub mod tls_mgr;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use herdr_relay_core::logging::Logger;
@@ -21,7 +22,7 @@ use herdr_relay_core::tls::install_crypto_provider;
 use herdr_relay_core::types::{RelayUrl, SecretString, SpkiFingerprint};
 use herdr_relay_core::ws::{WsStream, WsTransport};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -41,6 +42,37 @@ pub use crate::tls_mgr::{AccessTokenSource, format_startup_banner};
 
 const MAX_LOGGED_PATH_LEN: usize = 128;
 const MAX_LOGGED_STREAM_ID_LEN: usize = 64;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default)]
+struct ActiveConnTracker {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+impl ActiveConnTracker {
+    fn enter(self: &Arc<Self>) -> ActiveConnGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveConnGuard(Arc::clone(self))
+    }
+
+    async fn wait_idle(&self, timeout: Duration) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        drop(tokio::time::timeout(timeout, self.idle.notified()).await);
+    }
+}
+
+struct ActiveConnGuard(Arc<ActiveConnTracker>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
 
 #[derive(Debug)]
 enum Route {
@@ -59,6 +91,7 @@ pub struct RunningRelay {
     tls_enabled: bool,
     log_path: PathBuf,
     logger: Logger,
+    active_conns: Arc<ActiveConnTracker>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
     gc_task: Option<JoinHandle<()>>,
@@ -104,6 +137,7 @@ impl RunningRelay {
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
+        let active_conns = Arc::new(ActiveConnTracker::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let gc_task = tokio::spawn(run_gc_loop(
             Arc::clone(&state),
@@ -114,6 +148,7 @@ impl RunningRelay {
             listener,
             loaded_tls.acceptor,
             state,
+            Arc::clone(&active_conns),
             shutdown_rx,
         ));
 
@@ -134,6 +169,7 @@ impl RunningRelay {
             tls_enabled,
             log_path,
             logger,
+            active_conns,
             shutdown_tx,
             accept_task: Some(accept_task),
             gc_task: Some(gc_task),
@@ -196,6 +232,7 @@ impl RunningRelay {
         if let Some(handle) = self.gc_task.take() {
             drop(handle.await);
         }
+        self.active_conns.wait_idle(SHUTDOWN_DRAIN_TIMEOUT).await;
         self.logger.info("relay.server", "shutdown_complete", &[]);
     }
 }
@@ -290,6 +327,7 @@ async fn run_accept_loop(
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
     state: Arc<RelayState>,
+    active_conns: Arc<ActiveConnTracker>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -312,7 +350,9 @@ async fn run_accept_loop(
         let conn_acceptor = acceptor.clone();
         let conn_state = Arc::clone(&state);
         let conn_shutdown = shutdown_rx.clone();
+        let conn_guard = active_conns.enter();
         tokio::spawn(async move {
+            let _guard = conn_guard;
             handle_connection(
                 tcp,
                 peer_addr.ip(),

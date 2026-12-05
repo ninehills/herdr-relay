@@ -79,9 +79,17 @@ where
     let (exists, existing_fp) = lookup_existing_relay(config, &relay_url).await?;
 
     let (relay_fp, access_token) = if exists {
+        if let Some(expected_fp) = args.trust_fp
+            && existing_fp != Some(expected_fp)
+        {
+            return Err(HostError::InvalidConfig(
+                "relay is already pinned to a different TLS fingerprint; run 'herdr-relay host revoke --relay <url>' before pinning a new certificate".to_owned(),
+            ));
+        }
         (existing_fp, args.access_token)
     } else {
-        let probed_fp = resolve_new_relay_fp(config, &relay_url, &mut login_io).await?;
+        let probed_fp =
+            resolve_new_relay_fp(config, &relay_url, args.trust_fp, &mut login_io).await?;
         let token = resolve_access_token(args.access_token, &mut login_io)?;
         (probed_fp, Some(token))
     };
@@ -178,6 +186,7 @@ async fn lookup_existing_relay(
 async fn resolve_new_relay_fp<R, WOut, WErr, FPass>(
     config: &HostCliConfig,
     relay_url: &RelayUrl,
+    trust_fp: Option<SpkiFingerprint>,
     login_io: &mut HostLoginIo<'_, R, WOut, WErr, FPass>,
 ) -> Result<Option<SpkiFingerprint>, HostError>
 where
@@ -189,6 +198,15 @@ where
     let probe = probe_relay_tls(relay_url, config.connect_timeout).await?;
     if probe.webpki_ok {
         return Ok(None);
+    }
+    if let Some(expected) = trust_fp {
+        if probe.spki_fp != expected {
+            return Err(HostError::Core(CoreError::Tls(format!(
+                "SPKI fingerprint mismatch for '{relay_url}': expected {expected}, got {}",
+                probe.spki_fp
+            ))));
+        }
+        return Ok(Some(probe.spki_fp));
     }
     let fp_hex = probe.spki_fp.to_hex();
     if !login_io.is_tty {
@@ -403,6 +421,8 @@ struct StatusJsonOutput {
     host_id: Option<HostId>,
     host_name: Option<String>,
     daemon_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_pid: Option<u32>,
     log_file: PathBuf,
     relays: Vec<RelayStatusView>,
     clients: Vec<ClientStatusView>,
@@ -445,12 +465,14 @@ async fn fetch_status_view(config: &HostCliConfig) -> Result<StatusJsonOutput, H
             host_id,
             host_name,
             log_file,
+            pid,
             relays,
             clients,
         }) => Ok(StatusJsonOutput {
             host_id: Some(host_id),
             host_name,
             daemon_running: true,
+            daemon_pid: pid,
             log_file: log_file.unwrap_or_else(|| config.log_path.clone()),
             relays,
             clients,
@@ -490,6 +512,8 @@ fn load_offline_status(config: &HostCliConfig) -> Result<StatusJsonOutput, HostE
             relay_fp: entry.relay_fp,
             pending_codes: 0,
             next_code_exp: None,
+            last_error: None,
+            reconnect_attempts: 0,
         });
         for client in entry.clients.into_values() {
             clients.push(ClientStatusView {
@@ -507,6 +531,7 @@ fn load_offline_status(config: &HostCliConfig) -> Result<StatusJsonOutput, HostE
         host_id,
         host_name,
         daemon_running: false,
+        daemon_pid: None,
         log_file: config.log_path.clone(),
         relays,
         clients,
@@ -525,6 +550,14 @@ fn write_status_tables<W: Write>(out: &mut W, status: &StatusJsonOutput) -> Resu
     let client_rows = build_client_rows(&status.clients, now);
 
     writeln!(out, "HOST: {host_name_col} ({host_id_col})")?;
+    if status.daemon_running {
+        match status.daemon_pid {
+            Some(pid) => writeln!(out, "DAEMON: running (pid {pid})")?,
+            None => writeln!(out, "DAEMON: running")?,
+        }
+    } else {
+        writeln!(out, "DAEMON: stopped")?;
+    }
     writeln!(out)?;
     writeln!(out, "RELAYS")?;
     write_aligned_table(out, &relay_rows)?;
@@ -544,18 +577,26 @@ fn build_relay_rows(relays: &[RelayStatusView], host_id_col: &str, now: i64) -> 
         "TLS PIN".to_owned(),
         "HOST ID".to_owned(),
         "PENDING".to_owned(),
+        "LAST ERROR".to_owned(),
     ]];
     for relay in relays {
         let pin = relay
             .relay_fp
             .map_or_else(|| "webpki".to_owned(), |fp| fp.abbreviated());
         let pending = format_pending_cell(relay.pending_codes, relay.next_code_exp, now);
+        let err_col = relay
+            .last_error
+            .as_deref()
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or("-")
+            .to_owned();
         rows.push(vec![
             relay.relay_url.to_string(),
             relay.state.clone(),
             pin,
             host_id_col.to_owned(),
             pending,
+            err_col,
         ]);
     }
     rows
@@ -809,6 +850,58 @@ fn apply_offline_revoke(
         | HostDaemonRequest::GetRelay { .. }
         | HostDaemonRequest::Login { .. }
         | HostDaemonRequest::Rename { .. }
-        | HostDaemonRequest::Status => Ok((0, 0)),
+        | HostDaemonRequest::Status
+        | HostDaemonRequest::Shutdown => Ok((0, 0)),
+    }
+}
+
+pub async fn run_host_stop(config: &HostCliConfig) -> Result<(), HostError> {
+    let mut stdout = io::stdout();
+    run_host_stop_to(config, &mut stdout).await
+}
+
+pub async fn run_host_stop_to<W: Write + Send>(
+    config: &HostCliConfig,
+    out: &mut W,
+) -> Result<(), HostError> {
+    config.validate()?;
+    match send_request(
+        &config.socket_path,
+        &HostDaemonRequest::Shutdown,
+        config.ipc_timeout,
+    )
+    .await
+    {
+        Ok(HostDaemonResponse::ShutdownOk) => {
+            wait_for_daemon_exit(config).await;
+            writeln!(out, "Host daemon stopped")?;
+            out.flush()?;
+            Ok(())
+        }
+        Ok(HostDaemonResponse::Error { code, message }) => {
+            Err(HostError::from_daemon_error(code, message))
+        }
+        Ok(_) => Err(HostError::Daemon(
+            "unexpected daemon response to shutdown".to_owned(),
+        )),
+        Err(err) if is_daemon_unreachable(&err) => {
+            writeln!(out, "Host daemon is not running")?;
+            out.flush()?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn wait_for_daemon_exit(config: &HostCliConfig) {
+    let deadline = tokio::time::Instant::now() + config.daemon_start_timeout;
+    let quick = std::time::Duration::from_millis(150);
+    while tokio::time::Instant::now() < deadline {
+        let down = !crate::ipc_client::ping_daemon(&config.socket_path, quick).await;
+        if down && let Ok(lock) = herdr_relay_core::ipc::acquire_daemon_lock(&config.socket_path) {
+            drop(lock);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
 }

@@ -6,8 +6,8 @@ use herdr_relay_core::logging::{LogConfig, Logger};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(25);
-pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 128 * 1024;
 pub const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_UNBIND_TIMEOUT: Duration = Duration::from_secs(3);

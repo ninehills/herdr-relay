@@ -9,6 +9,10 @@ pub const PATH_PAIR: &str = "/v1/pair";
 pub const PATH_CLIENT_STREAM: &str = "/v1/client/stream";
 pub const PATH_HOST_STREAM_PREFIX: &str = "/v1/host/stream/";
 
+pub const WS_CLOSE_AUTH_FAILED: u16 = 4001;
+pub const WS_CLOSE_CLIENT_REVOKED: u16 = 4003;
+pub const WS_CLOSE_SESSION_REPLACED: u16 = 4009;
+
 pub const MAX_SUBFRAME_PLAINTEXT: usize = 32 * 1024;
 pub const MAX_WIRE_HOST_NAME_LEN: usize = 128;
 
@@ -25,6 +29,8 @@ const SUB_EXIT: u8 = 0x06;
 const SUB_ERROR: u8 = 0x07;
 const SUB_PAIR_ACK: u8 = 0x08;
 const SUB_UNBIND: u8 = 0x09;
+const SUB_PAIR_COMMITTED: u8 = 0x0a;
+const SUB_HOST_META: u8 = 0x0b;
 
 pub fn host_stream_path(stream_id: &StreamId) -> String {
     format!("{PATH_HOST_STREAM_PREFIX}{stream_id}")
@@ -60,9 +66,17 @@ pub enum ServerControlMsg {
     PairCommitted {
         client_id: ClientId,
     },
+    HostRenamed {
+        host_name: String,
+    },
+    Reconciled {
+        missing_client_ids: Vec<ClientId>,
+    },
     Error {
         code: ErrorCode,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<ClientId>,
     },
 }
 
@@ -159,11 +173,18 @@ pub enum SubFrame {
     Error { code: String, message: String },
     PairAck,
     Unbind,
+    PairCommitted,
+    HostMeta { host_name: String },
 }
 
 #[derive(Serialize, Deserialize)]
 struct OpenPayload {
     cmd: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HostMetaPayload {
+    host_name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,6 +243,13 @@ impl SubFrame {
             }
             Self::PairAck => Ok(vec![SUB_PAIR_ACK]),
             Self::Unbind => Ok(vec![SUB_UNBIND]),
+            Self::PairCommitted => Ok(vec![SUB_PAIR_COMMITTED]),
+            Self::HostMeta { host_name } => {
+                let json = serde_json::to_vec(&HostMetaPayload {
+                    host_name: host_name.clone(),
+                })?;
+                encode_with_payload(SUB_HOST_META, &json)
+            }
         }
     }
 
@@ -262,6 +290,16 @@ impl SubFrame {
             SUB_UNBIND => {
                 require_empty(payload, "UNBIND")?;
                 Ok(Self::Unbind)
+            }
+            SUB_PAIR_COMMITTED => {
+                require_empty(payload, "PAIR_COMMITTED")?;
+                Ok(Self::PairCommitted)
+            }
+            SUB_HOST_META => {
+                let parsed: HostMetaPayload = serde_json::from_slice(payload)?;
+                Ok(Self::HostMeta {
+                    host_name: parsed.host_name,
+                })
             }
             _ => Err(CoreError::InvalidFrame(format!(
                 "unknown subframe type 0x{tag:02x}"

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use herdr_relay_core::ipc::{
-    HostDaemonRequest, HostDaemonResponse, read_ipc_frame, write_ipc_frame,
+    DaemonLock, HostDaemonRequest, HostDaemonResponse, acquire_daemon_lock, read_ipc_frame,
+    write_ipc_frame,
 };
 #[cfg(unix)]
 use herdr_relay_core::logging::Logger;
@@ -38,6 +39,8 @@ pub struct RunningHostDaemon {
     shutdown_tx: watch::Sender<bool>,
     #[cfg(unix)]
     accept_task: JoinHandle<()>,
+    #[cfg(unix)]
+    _lock: DaemonLock,
 }
 
 impl fmt::Debug for RunningHostDaemon {
@@ -90,6 +93,7 @@ pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon,
     let logger = Logger::open(config.log.clone())?;
     ensure_dir_0700(&config.config_dir)?;
 
+    let lock = acquire_daemon_lock(&config.socket_path)?;
     let identity_file = HostIdentityFile::load_or_create(&config.config_dir)?;
     let host_id = identity_file.host_id.clone();
     let relays_file = RelaysFile::load_or_empty(&config.config_dir)?;
@@ -100,36 +104,30 @@ pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon,
         identity_file,
     ));
     let store = Arc::new(RelayStore::new(config.config_dir.clone(), relays_file));
-    let active_streams = Arc::new(ActiveStreams::new());
     let pool = Arc::new(RelayPool::new(
         config.clone(),
         Arc::clone(&identity),
         store,
-        active_streams,
+        Arc::new(ActiveStreams::new()),
         logger.clone(),
     ));
     let restored_relays = pool.restore_from_store().await?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let pool_clone = Arc::clone(&pool);
-    let request_timeout = config.connect_timeout;
-    let accept_task = tokio::spawn(async move {
-        run_ipc_accept_loop(listener, pool_clone, request_timeout, shutdown_rx).await;
-    });
+    let accept_task = spawn_accept_task(
+        listener,
+        &pool,
+        config.connect_timeout,
+        &shutdown_tx,
+        shutdown_rx,
+    );
 
-    let host_name = identity.current_host_name();
-    let socket_display = config.socket_path.display().to_string();
-    let log_file_display = logger.path().display().to_string();
-    logger.info(
-        "host.daemon",
-        "started",
-        &[
-            ("host_id", &host_id),
-            ("host_name", &host_name),
-            ("socket", &socket_display),
-            ("restored_relays", &restored_relays),
-            ("log_file", &log_file_display),
-        ],
+    log_daemon_started(
+        &logger,
+        &host_id,
+        &identity.current_host_name(),
+        &config.socket_path,
+        restored_relays,
     );
 
     Ok(RunningHostDaemon {
@@ -138,7 +136,53 @@ pub async fn start_daemon(config: HostDaemonConfig) -> Result<RunningHostDaemon,
         pool,
         shutdown_tx,
         accept_task,
+        _lock: lock,
     })
+}
+
+#[cfg(unix)]
+fn spawn_accept_task(
+    listener: tokio::net::UnixListener,
+    pool: &Arc<RelayPool>,
+    request_timeout: Duration,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let pool_clone = Arc::clone(pool);
+    let accept_shutdown_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        run_ipc_accept_loop(
+            listener,
+            pool_clone,
+            request_timeout,
+            accept_shutdown_tx,
+            shutdown_rx,
+        )
+        .await;
+    })
+}
+
+#[cfg(unix)]
+fn log_daemon_started(
+    logger: &Logger,
+    host_id: &HostId,
+    host_name: &str,
+    socket_path: &Path,
+    restored_relays: usize,
+) {
+    let socket_display = socket_path.display().to_string();
+    let log_file_display = logger.path().display().to_string();
+    logger.info(
+        "host.daemon",
+        "started",
+        &[
+            ("host_id", host_id),
+            ("host_name", &host_name),
+            ("socket", &socket_display),
+            ("restored_relays", &restored_relays),
+            ("log_file", &log_file_display),
+        ],
+    );
 }
 
 #[cfg(not(unix))]
@@ -151,15 +195,19 @@ pub async fn start_daemon(_config: HostDaemonConfig) -> Result<RunningHostDaemon
 
 pub async fn run_daemon_until_signal(config: HostDaemonConfig) -> Result<(), HostError> {
     let running = start_daemon(config).await?;
-    wait_for_shutdown_signal().await?;
+    let mut shutdown_rx = running.shutdown_tx.subscribe();
+    wait_for_shutdown(&mut shutdown_rx).await?;
     running.shutdown().await;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() -> Result<(), HostError> {
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) -> Result<(), HostError> {
     use tokio::signal::unix::{SignalKind, signal};
 
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
     let mut sighup = signal(SignalKind::hangup())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -168,12 +216,17 @@ async fn wait_for_shutdown_signal() -> Result<(), HostError> {
             _ = sighup.recv() => {}
             _ = sigterm.recv() => return Ok(()),
             _ = sigint.recv() => return Ok(()),
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> Result<(), HostError> {
+async fn wait_for_shutdown(_shutdown_rx: &mut watch::Receiver<bool>) -> Result<(), HostError> {
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
@@ -183,6 +236,7 @@ async fn run_ipc_accept_loop(
     listener: tokio::net::UnixListener,
     pool: Arc<RelayPool>,
     io_timeout: Duration,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -197,8 +251,9 @@ async fn run_ipc_accept_loop(
                     continue;
                 };
                 let pool_ref = Arc::clone(&pool);
+                let stop_tx = shutdown_tx.clone();
                 tokio::spawn(async move {
-                    handle_ipc_connection(stream, pool_ref, io_timeout).await;
+                    handle_ipc_connection(stream, pool_ref, io_timeout, stop_tx).await;
                 });
             }
         }
@@ -210,6 +265,7 @@ async fn handle_ipc_connection(
     mut stream: tokio::net::UnixStream,
     pool: Arc<RelayPool>,
     io_timeout: Duration,
+    shutdown_tx: watch::Sender<bool>,
 ) {
     let req_res = tokio::time::timeout(
         io_timeout,
@@ -219,14 +275,18 @@ async fn handle_ipc_connection(
     let Ok(Ok(request)) = req_res else {
         return;
     };
-    let response = dispatch_request(&pool, request).await;
+    let response = dispatch_request(&pool, &shutdown_tx, request).await;
     drop(tokio::time::timeout(io_timeout, write_ipc_frame(&mut stream, &response)).await);
 }
 
 #[cfg(unix)]
-async fn dispatch_request(pool: &Arc<RelayPool>, request: HostDaemonRequest) -> HostDaemonResponse {
+async fn dispatch_request(
+    pool: &Arc<RelayPool>,
+    shutdown_tx: &watch::Sender<bool>,
+    request: HostDaemonRequest,
+) -> HostDaemonResponse {
     let (op, is_mutating) = ipc_request_meta(&request);
-    let response = execute_ipc_request(pool, request).await;
+    let response = execute_ipc_request(pool, shutdown_tx, request).await;
     log_ipc_outcome(pool, op, is_mutating, &response);
     response
 }
@@ -243,6 +303,7 @@ fn ipc_request_meta(request: &HostDaemonRequest) -> (&'static str, bool) {
         HostDaemonRequest::RevokeRelay { .. } => ("revoke_relay", true),
         HostDaemonRequest::RevokeCodes { .. } => ("revoke_codes", true),
         HostDaemonRequest::RevokeAll => ("revoke_all", true),
+        HostDaemonRequest::Shutdown => ("shutdown", true),
     }
 }
 
@@ -275,6 +336,7 @@ fn log_ipc_outcome(
 #[cfg(unix)]
 async fn execute_ipc_request(
     pool: &Arc<RelayPool>,
+    shutdown_tx: &watch::Sender<bool>,
     request: HostDaemonRequest,
 ) -> HostDaemonResponse {
     match request {
@@ -298,7 +360,7 @@ async fn execute_ipc_request(
             },
             Err(err) => error_response(&err),
         },
-        HostDaemonRequest::Rename { host_name } => match pool.rename(host_name) {
+        HostDaemonRequest::Rename { host_name } => match pool.rename(host_name).await {
             Ok(out) => HostDaemonResponse::RenameOk {
                 host_name: out.host_name,
                 previous_name: out.previous_name,
@@ -311,6 +373,7 @@ async fn execute_ipc_request(
                 host_id: snapshot.host_id,
                 host_name: Some(snapshot.host_name),
                 log_file: Some(snapshot.log_file),
+                pid: Some(std::process::id()),
                 relays: snapshot.relays,
                 clients: snapshot.clients,
             },
@@ -326,6 +389,10 @@ async fn execute_ipc_request(
             revoke_response(pool.revoke_codes(relay_url.as_ref()))
         }
         HostDaemonRequest::RevokeAll => revoke_response(pool.revoke_all().await),
+        HostDaemonRequest::Shutdown => {
+            let _sent = shutdown_tx.send(true);
+            HostDaemonResponse::ShutdownOk
+        }
     }
 }
 

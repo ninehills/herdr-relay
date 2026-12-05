@@ -8,6 +8,8 @@ TARGET_DARWIN_ARM64 := aarch64-apple-darwin
 TARGET_DARWIN_AMD64 := x86_64-apple-darwin
 TARGET_LINUX_AMD64  := x86_64-unknown-linux-musl
 TARGET_LINUX_ARM64  := aarch64-unknown-linux-musl
+CHAOS_IMAGE         := herdr-relay-chaos:latest
+CHAOS_PYTHON        ?= python3
 
 ALL_TARGETS := \
 	$(TARGET_DARWIN_ARM64) \
@@ -20,7 +22,7 @@ ALL_TARGETS := \
 .PHONY: help setup \
 	build-darwin-arm64 build-darwin-amd64 build-darwin \
 	build-linux-amd64 build-linux-arm64 build-linux \
-	build-all dist check clean
+	build-all dist check chaos clean
 
 help:
 	@printf "herdr-relay (%s) build targets:\n" "$(VERSION)"
@@ -34,6 +36,7 @@ help:
 	@printf "  make build-all           Build all 4 release binaries (Darwin + Linux musl)\n"
 	@printf "  make dist                Build all 4 targets and package tar.gz + SHA256SUMS.txt in %s/\n" "$(DIST_DIR)"
 	@printf "  make check               Run cargo fmt, clippy, and workspace tests\n"
+	@printf "  make chaos               Build Linux ARM64 binary, chaos Docker image, and run C01-C08\n"
 	@printf "  make clean               Remove %s/ and cargo build artifacts\n" "$(DIST_DIR)"
 
 setup:
@@ -108,6 +111,10 @@ check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
+
+chaos: build-linux-arm64
+	docker build -t $(CHAOS_IMAGE) chaos
+	$(CHAOS_PYTHON) chaos/run_chaos.py
 
 clean:
 	rm -rf $(DIST_DIR) && cargo clean

@@ -552,6 +552,12 @@ async fn host_name_register_rename_validation_and_restart_persistence() -> TestR
         },
     )
     .await?;
+    let ack1: ServerControlMsg = recv_json(&mut ws2, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(ack1, ServerControlMsg::HostRenamed { ref host_name } if host_name == "prod-box-2"),
+        &format!("expected HostRenamed ack, got {ack1:?}"),
+    )?;
+
     send_json(
         &mut ws2,
         &HostControlMsg::RenameHost {
@@ -559,6 +565,12 @@ async fn host_name_register_rename_validation_and_restart_persistence() -> TestR
         },
     )
     .await?;
+    let err1: ServerControlMsg = recv_json(&mut ws2, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(err1, ServerControlMsg::Error { .. }),
+        &format!("expected Error for invalid host_name, got {err1:?}"),
+    )?;
+
     send_json(
         &mut ws2,
         &HostControlMsg::RenameHost {
@@ -566,6 +578,11 @@ async fn host_name_register_rename_validation_and_restart_persistence() -> TestR
         },
     )
     .await?;
+    let err2: ServerControlMsg = recv_json(&mut ws2, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(err2, ServerControlMsg::Error { .. }),
+        &format!("expected Error for empty host_name, got {err2:?}"),
+    )?;
 
     send_json(&mut ws2, &HostControlMsg::IssueCode).await?;
     let resp: ServerControlMsg = recv_json(&mut ws2, TEST_TIMEOUT).await?;

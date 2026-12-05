@@ -149,12 +149,12 @@ herdr-relay host login wss://<RELAY_HOST>:8787 --name devbox
 For scripts or automation, you may also pass the token via environment variable or `--token`:
 
 ```bash
-HERDR_RELAY_TOKEN="<ACCESS_TOKEN>" herdr-relay host login wss://<RELAY_HOST>:8787
+HERDR_RELAY_TOKEN="<ACCESS_TOKEN>" HERDR_RELAY_TRUST_FP="<SHA256_HEX>" herdr-relay host login wss://<RELAY_HOST>:8787
 # or
-herdr-relay host login wss://<RELAY_HOST>:8787 --token "<ACCESS_TOKEN>"
+herdr-relay host login wss://<RELAY_HOST>:8787 --token "<ACCESS_TOKEN>" --trust-fp "<SHA256_HEX>"
 ```
 
-When connecting to a relay with a self-signed certificate for the first time, an interactive terminal displays the full 64-hex SPKI SHA-256 fingerprint and prompts for confirmation (defaults to `N`; non-interactive terminals reject immediately):
+When connecting to a relay with a self-signed certificate for the first time, `--trust-fp` (or `HERDR_RELAY_TRUST_FP`) pins the SPKI SHA-256 fingerprint non-interactively; otherwise an interactive terminal displays the full 64-hex SPKI SHA-256 fingerprint and prompts for confirmation (defaults to `N`; non-interactive terminals reject immediately). If the relay is already pinned, passing a different `--trust-fp` is rejected until you run `herdr-relay host revoke --relay <RELAY_URL>`:
 
 ```text
 The authenticity of relay 'wss://203.0.113.10:8787' can't be established.
@@ -203,14 +203,15 @@ herdr-relay host rename prodbox --json
 
   `herdr-relay connect status`, `herdr-relay connect rm`, and `herdr-relay connect add --replace` track machines via `binding_id`, so local `hc machine rename` updates are reflected automatically without causing `detached` entries or orphaned bindings.
 
-### Inspect Host Status
+### Inspect and Stop Host Daemon (`host status` / `host stop`)
 
 ```bash
 herdr-relay host status
 herdr-relay host status --json
+herdr-relay host stop
 ```
 
-Displays the current host name and ID, connected relay pool, abbreviated TLS fingerprints, pending pairing code counts, all authorized controllers (`CLIENT ID`, connection state, active stream count), and the `host.log` path.
+Displays the current host name and ID, daemon state (`DAEMON: running (pid ...)` / `stopped`), connected relay pool (`LAST ERROR` column included), abbreviated TLS fingerprints, pending pairing code counts, all authorized controllers (`CLIENT ID`, `connected` / `offline` / `unregistered` state, active stream count), and the `host.log` path. `host stop` gracefully shuts down the running background daemon cleanly (idempotent if already stopped).
 
 ### Run as a Persistent Service (`host daemon`)
 
@@ -275,14 +276,15 @@ hc put devbox/<TERM_ID> ./local-file.tar.gz
 hc attach devbox/<TERM_ID>
 ```
 
-### Inspect Controller Status
+### Inspect and Rename on the Controller (`connect status` / `connect rename`)
 
 ```bash
 herdr-relay connect status
 herdr-relay connect status --json
+herdr-relay connect rename <OLD_NAME> <NEW_NAME> [--json]
 ```
 
-Combines local binding credentials with `hc machine ls` state (matched by `binding_id`, so machines renamed with `hc machine rename` retain their live name and state) and prints the `connect.log` path. If a machine was manually removed with `hc machine rm`, its status is reported as `detached`.
+Combines local binding credentials with `hc machine ls` state strictly read-only (matched by `binding_id`, showing remote `HOST` and `DETAIL`, so machines renamed with `hc machine rename` retain their live name and state) and prints the `connect.log` path. Removed machines show `detached`, and missing/stopped `hc` shows `hc_unavailable`. `connect rename` updates both the `hc` machine alias and the local `BindingFile` together (and rejects operations targeting stale pre-rename names or non-relay machines).
 
 ---
 
@@ -361,9 +363,10 @@ All configuration, state, and log directories use mode `0700`, and keys, credent
   - `state.json`: persistent relay binding table (`host_auth_pk`, `host_name`, and SHA-256 hashes of `reconnect_token`)
   - `logs/relay.log`, `logs/host.log`, `logs/connect.log`: rotating runtime logs (`0600`)
 
-### Protocol and Security Specification
+### Protocol, Security Specification, and Chaos Testing
 
-See [spec.md](spec.md) for the threat model, cryptographic primitives, Wire Protocol v1, E2EE subframe layout, and acceptance criteria.
+- See [spec.md](spec.md) for the threat model, cryptographic primitives, Wire Protocol v1, E2EE subframe layout, `HERDR_RELAY_*_MS` heartbeat/reconnect env overrides, and acceptance criteria.
+- Run the containerized Docker chaos suite (`make chaos` or `CHAOS_PYTHON="conda run -n dev python3" make chaos`) and see [chaos/REPORT.md](chaos/REPORT.md) for real `hc` / `herdr-core` fault-injection results.
 
 ---
 

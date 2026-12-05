@@ -111,12 +111,14 @@
    - Relay 回复：`{ "type": "registered" }`。
 2. **重连状态对账（Offline Revocation Sync）**：
    - 注册成功后，Host 立即发送：`{ "type": "reconcile", "active_client_ids": ["c_...", ...] }`。
-   - Relay 自动清除该 `host_id` 下不在 `active_client_ids` 中的历史绑定记录，保证 Host 离线期间本地执行的 `revoke` 在重连后立即同步。
+   - Relay 自动清除该 `host_id` 下不在 `active_client_ids` 中的历史绑定记录，并通过 `{ "type": "reconciled", "active_client_ids": [...], "revoked_client_ids": [...], "missing_client_ids": [...] }` 回传服务端当前认知集合；Host 据此将已被控制端移除或因 Relay `state.json` 丢失而失效的本地客户端标记为 `unregistered`。
 3. **其他控制面消息**：
    - `issue_code`（Host → Relay）：`{ "type": "issue_code" }` → Relay 返回 `{ "type": "code_issued", "code": "...", "code_hash": "<64-hex>", "exp": 1796380000 }`。
    - `open_stream`（Relay → Host）：`{ "type": "open_stream", "stream_id": "<128-bit-hex>", "host_stream_token": "<128-bit-b64url>", "kind": "pair" | "data", "client_id": "c_...", "code_hash": "<仅 pair 时>" }`。
-   - `pair_commit`（Host → Relay）：`{ "type": "pair_commit", "client_id": "c_..." }`，通知 Relay 将该临时配对记录持久化。
-   - `rename_host`（Host → Relay）：`{ "type": "rename_host", "host_name": "<NEW_NAME>" }`，用于 Host 在线重命名后实时同步 Relay `state.json` 中的 `host_name`（离线重命名则在下次 `register` 时同步）。
+   - `pair_commit`（Host → Relay）：`{ "type": "pair_commit", "client_id": "c_..." }` → Relay 持久化记录并回复 `{ "type": "pair_committed", "client_id": "c_...", "changed": true|false }`。
+   - `probe_liveness`（Relay → Host）：当客户端建流等待 `open_stream` 超过 `stream_timeout` 时下发 `{ "type": "probe_liveness" }`，触发 Host Control WS 即时发送心跳探测，加快黑洞断连收敛。
+   - `rename_host`（Host → Relay）：`{ "type": "rename_host", "host_name": "<NEW_NAME>" }` → Relay 更新并持久化 `host_name` 后广播 `{ "type": "host_renamed", "host_name": "<NEW_NAME>" }`（离线重命名则在下次 `register` 时同步）。
+   - `replaced`（Relay → Host 旧 Control WS）：同一 `host_id` 建立新 Control WS 后，旧控制流收到 `{ "type": "replaced" }` 并退出。
    - `revoke_client`（Host → Relay）：`{ "type": "revoke_client", "client_id": "c_..." }`，通知 Relay 立即删除凭证并关闭对应活跃流。
    - `revoke_all_codes`（Host → Relay）：`{ "type": "revoke_all_codes" }`，作废该 Host 下所有未使用的配对码。
 
@@ -140,8 +142,10 @@ Controller                          Relay (Untrusted)                       Host
     |                                       |           销毁 psk, 绑定 cpk       |
     |<-- Noise_IKpsk1 Msg2 (含 host_name) ---------------------------------------|
     |-- 加密帧 PAIR_ACK --------------------------------------------------------->|
+    |<-- 加密帧 PAIR_COMMITTED ----------------------------------------------------|
     |   保存 bindings/<id>.json             |<-- 7. Control: pair_commit --------|
-    |   执行 hc machine add --via ...       |   持久化 (host_id, client_id, hash) |
+    |   执行 hc machine add --via ...       |   持久化 (host_id, client_id, hash)|
+    |   (hc add 失败则先恢复原绑定再回滚)   |--> Control: pair_committed --------|
 ```
 
 - **单次并发原子性**：Relay 收到 `/v1/pair` 时在临界区内原子移除 `code`，多个并发请求至多 1 个进入配对流，其余立即返回 `code_invalid`。
@@ -172,12 +176,15 @@ Controller                          Relay (Untrusted)                       Host
 | `0x06` `EXIT` | Host → Client | `i32` 小端序（4 字节） | 远端进程退出码（被信号终止时为 `-1`），随后关闭流 |
 | `0x07` `ERROR` | Host → Client | UTF-8 JSON `{"code","message"}` | Host 侧拒绝或启动失败 |
 | `0x08` `PAIR_ACK` | Client → Host | 空 | 仅配对流使用，确认绑定完成 |
+| `0x09` `UNBIND` | Client → Host | 空 | Control 端 `connect rm` 时尽力通知 Host 注销绑定 |
+| `0x0a` `PAIR_COMMITTED` | Host → Client | 空 | Host 完成 `pair_commit` 落盘后通知 Controller 写入本地绑定 |
+| `0x0b` `HOST_META` | Host → Client | UTF-8 JSON `{"host_name": "..."}` | 推送 Host 当前有效主机名（建流初始与在线 `host rename` 时发送），Controller 静默更新本地 `BindingFile.host_name` |
 
 ### 4.4 背压、心跳与标准错误码
 
-- **背压与帧限额**：Relay 强制单 WebSocket Binary Frame 上限为 `128 KiB`，每个 Stream 双向转发通道缓冲区上限为 `512 KiB`；下游阻塞时暂停上游读取，避免慢消费者引发内存膨胀。
-- **心跳保活**：Control WS 与 Stream WS 均启用 WebSocket `Ping`/`Pong`（每 25s 发送一次，连续 15s 未收到 `Pong` 判定半开断连）；Host Control WS 断线后按指数退避加抖动重连（初始 1s，上限 60s）。
-- **标准错误码**：`auth_failed`、`code_invalid`、`code_expired`、`rate_limited`、`client_revoked`、`host_offline`、`stream_timeout`、`version_mismatch`、`limit_exceeded`。
+- **背压与帧限额**：Relay 强制单 WebSocket Binary Frame 上限为 `128 KiB`，每个 Stream 双向转发通道缓冲区上限为 `512 KiB`；下游阻塞时暂停上游读取，避免慢消费者引发内存膨胀。`dial` 与 `session` 将 `Ping`/`Pong` 控制帧与 `Binary` 数据帧分离并在写任务中优先调度控制帧。
+- **心跳保活与环境变量覆盖**：Control WS 与 Stream WS 均启用 WebSocket `Ping`/`Pong`（默认 `ping_interval=15s`、`pong_timeout=10s`、`stream_timeout=10s`、`ipc_timeout=20s`；任一方向接收到有效 `Binary` 数据帧同样刷新对端活跃计时，下游背压暂停读流时定期发送非请求 RFC 6455 `Pong` 保活）；Host Control WS 断线后按指数退避加抖动重连（初始 `1s`，上限 `15s`）。支持通过 `HERDR_RELAY_PING_INTERVAL_MS`、`HERDR_RELAY_PONG_TIMEOUT_MS`、`HERDR_RELAY_RECONNECT_INITIAL_MS`、`HERDR_RELAY_RECONNECT_MAX_MS`、`HERDR_RELAY_STREAM_TIMEOUT_MS` 调整超时窗口。
+- **WebSocket Close Code 与标准错误码**：自定义关闭码 `4001`（`auth_failed`）、`4003`（`client_revoked`）、`4009`（`host_offline`）经由 Relay 透传给 Controller；`connect dial` 仅在收到 `4001`/`4003` 或认证子帧错误时输出 `Permission denied (publickey)`。标准错误码：`auth_failed`、`code_invalid`、`code_expired`、`rate_limited`、`client_revoked`、`host_offline`、`stream_timeout`、`version_mismatch`、`limit_exceeded`。
 
 ---
 
@@ -220,8 +227,8 @@ $XDG_STATE_HOME/herdr-relay/
 - **名称合规**：`hc machine add --via` 强制要求 `--name`，`herdr-relay connect add` 将配对 JSON 中的 `host` 规范化为合法机器名（≤32 字符、避开 `t<数字>` 终端 ID 形态）后传入。
 - **命令行零密钥泄露**：`--via` 参数与进程列表中仅出现 `binding_id`，不包含 `reconnect_token` 或私钥。
 - **`--via` 尾随参数兼容**：`herdr-relay connect dial <BINDING_ID> [REMOTE_CMD]` 接收 `herdr-core` 追加的远端命令（覆盖 `hc connect`、版本探测、`hc machine update` 安装脚本等），通过 E2EE `OPEN` 帧发送给 Host，并将本进程 `stdin`/`stdout`/`stderr` 与退出码透明桥接至远端。
-- **精准触发 `needs_login` 状态**：对照 `herdr-core`（`machines.rs` 的 `wants_login` 逻辑），当 `herdr-relay connect dial` 收到 `client_revoked` 或 E2EE 认证失败时，**必须向 `stderr` 输出包含 `Permission denied (publickey)` 的错误行**（例如 `Permission denied (publickey): client revoked; re-pair with herdr-relay connect add --replace`）并以退出码 **`255`** 退出。这可使 `herdr-core` 立即将机器状态置为 `needs_login`（切入 2m / 5m / 10m 慢速退避）并跳过多余的 Windows 重试探测。
-- **原地重配对（`--replace`）与客户端改名兼容**：因 `herdr-core` 禁止重复添加同一远端 `core.id`（会报 `already_added`），执行 `herdr-relay connect add --replace --name <NAME> <NEW_PAIRING_STRING>` 时，若该机器已绑定至本工具，直接原子覆写原有 `bindings/<binding_id>.json` 中的新凭证，随后在交互终端调用 `hc machine login <NAME>`（非交互环境则先 `hc machine rm` 再 `hc machine add`）触发立即重连，无需删除重建机器配置。此外，`connect status`、`connect rm` 与 `connect add --replace` 均从 `hc machine ls` 的 `--via` 目标解析 `binding_id` 进行匹配，确保用户执行 `hc machine rename <OLD> <NEW>` 后仍正确关联原绑定而不出现 `detached` 或孤立文件。
+- **精准触发 `needs_login` 状态**：对照 `herdr-core`（`machines.rs` 的 `wants_login` 逻辑），仅当 `herdr-relay connect dial` 收到自定义 WebSocket Close 码 `4001`/`4003` 或服务端/Host 明确返回 `client_revoked` / `auth_failed` 时，向 `stderr` 输出包含 `Permission denied (publickey)` 的错误行（例如 `Permission denied (publickey): client revoked; re-pair with herdr-relay connect add --replace`）并以退出码 **`255`** 退出；对网络黑洞、`host_offline`、`stream_timeout` 等瞬态故障绝不输出该前缀，防止 `hc` 误判为 `needs_login`。
+- **原地重配对（`--replace`）、重复守卫与改名兼容**：因 `herdr-core` 禁止重复添加同一远端 `core.id`（会报 `already_added`），`connect add` 在消耗配对码前先检查同 `hpk` + 同 `relay_url` 已有绑定（无 `--replace` 与 `--name` 时本地直接拒绝，同时阻止跨主机 `--name --replace` 覆盖其他主机别名）以及非 `herdr-relay` 托管同名机器冲突；`--replace` 失败时先恢复原 `BindingFile` 再恢复原 `hc` 登记。此外，`connect status` 保持严格只读（展示外部 `hc machine rename` 后的实际名称与 `HOST` / `DETAIL`），若外部改名后继续对旧名执行 `connect rm` 或 `connect rename` 会明确拒绝并提示当前 `hc` 名称；`connect rename <OLD> <NEW>` 可同步更新 `hc` 与本地绑定。
 
 ### 5.3 被控端接入与保活
 
@@ -242,14 +249,16 @@ herdr-relay
 │   ├── status  [--json]
 │   └── disable
 ├── host
-│   ├── login   <RELAY_URL> [--token <TOKEN>] [--name <NAME>] [--json]
+│   ├── login   <RELAY_URL> [--token <TOKEN>] [--name <NAME>] [--trust-fp <SHA256_HEX>] [--json]
 │   ├── rename  <NEW_NAME> [--json]
 │   ├── status  [--json]
 │   ├── revoke  [CLIENT_ID] [--relay <RELAY_URL>] [--codes] [--all]
+│   ├── stop
 │   └── daemon
 └── connect
     ├── add     <PAIRING_STRING> [--name <NAME>] [--replace] [--json]
     ├── status  [--json]
+    ├── rename  <OLD_NAME> <NEW_NAME> [--json]
     ├── rm      <NAME>
     └── dial    <BINDING_ID> [REMOTE_CMD]      # 内部命令（隐藏），供 hc --via 调用
 ```
@@ -294,9 +303,10 @@ Usage: herdr-relay relay enable [OPTIONS]   # 选项同 serve
 Usage: herdr-relay host login [OPTIONS] <RELAY_URL>
 
 Options:
-      --token <TOKEN>     Relay AccessToken（支持环境变量 HERDR_RELAY_TOKEN；首次登录省略时交互输入，已登录自动复用）
-      --name <NAME>       自定义并持久化被控机名称（写入 host.json、同步 Relay 并写入配对字符串）
-      --json              输出 JSON 格式配对结果（含 pairing_string、exp、host_id、host_name）
+      --token <TOKEN>          Relay AccessToken（支持环境变量 HERDR_RELAY_TOKEN；首次登录省略时交互输入，已登录自动复用）
+      --name <NAME>            自定义并持久化被控机名称（写入 host.json、同步 Relay 并写入配对字符串）
+      --trust-fp <SHA256_HEX>  非交互方式指定并校验 Relay TLS SPKI SHA-256 指纹（支持环境变量 HERDR_RELAY_TRUST_FP；若已 pin 且指纹不同则拒绝覆盖）
+      --json                   输出 JSON 格式配对结果（含 pairing_string、exp、host_id、host_name）
 ```
 
 **终端输出示例（首次连接自签名 Relay）**：
@@ -322,7 +332,7 @@ Usage: herdr-relay host rename [--json] <NEW_NAME>
 ```
 
 #### `herdr-relay host status`
-展示当前主机名、被控机已连接的所有 Relay、TLS 指纹缩略、剩余有效期的待用配对码、全部已授权 Client 的实时状态（`connected` 定义为活跃 Stream 数 > 0，否则为 `offline`）以及 `host.log` 路径。
+展示当前主机名、守护进程运行状态（`DAEMON: running (pid ...)` / `stopped`）、被控机已连接的所有 Relay（含 `LAST ERROR`）、TLS 指纹缩略、剩余有效期的待用配对码、全部已授权 Client 的实时状态（`connected` / `offline` / `unregistered`）以及 `host.log` 路径。
 
 ```text
 Usage: herdr-relay host status [--json]
@@ -330,11 +340,12 @@ Usage: herdr-relay host status [--json]
 
 ```text
 HOST: devbox (h_9f8a...c1d2)
+DAEMON: running (pid 41234)
 
 RELAYS
-RELAY                     STATE      TLS PIN          HOST ID        PENDING
-wss://203.0.113.10:8787   connected  9f86d081...0a08  h_9f8a...c1d2  1 (8m left)
-wss://10.20.0.5:8787      connected  4b227777...e3a1  h_9f8a...c1d2  0
+RELAY                     STATE      TLS PIN          HOST ID        PENDING      LAST ERROR
+wss://203.0.113.10:8787   connected  9f86d081...0a08  h_9f8a...c1d2  1 (8m left)  -
+wss://10.20.0.5:8787      connected  4b227777...e3a1  h_9f8a...c1d2  0            -
 
 CLIENTS
 CLIENT ID    CLIENT NAME     RELAY                    STATE      STREAMS  SINCE / LAST SEEN
@@ -345,7 +356,7 @@ Log file: ~/.local/state/herdr-relay/logs/host.log
 ```
 
 #### `herdr-relay host revoke`
-本地优先吊销：立即终止目标 Client 的所有活跃 Stream 与子进程并删除本地 `cpk` 授权，随后异步通知 Relay 清除对应记录（离线时待重连对账同步）。
+本地优先吊销：立即终止目标 Client 的所有活跃 Stream 与子进程组并删除本地 `cpk` 授权，随后异步通知 Relay 清除对应记录（离线时待重连对账同步）。
 
 ```text
 Usage: herdr-relay host revoke [OPTIONS] [CLIENT_ID]
@@ -356,37 +367,43 @@ Options:
       --all               吊销全部 Relay 与 Client 授权
 ```
 
+#### `herdr-relay host stop`
+通过 IPC 向正在运行的后台守护进程发送优雅关闭指令；若守护进程未运行则幂等返回。
+
 #### `herdr-relay host daemon`
-前台运行被控机常驻守护进程（供 `systemd` / `launchd` 托管，或由 `host login` 自动后台拉起）。
+前台运行被控机常驻守护进程（由 `DaemonLock` 文件锁保证单实例，供 `systemd` / `launchd` 托管，或由 `host login` 自动后台拉起）。
 
 ### 6.3 控制端：`herdr-relay connect`
 
 #### `herdr-relay connect add <PAIRING_STRING>`
-解码一次性 Base62 配对字符串，完成 E2EE 绑定、保存本地凭证并注册至 `hc`。
+解码一次性 Base62 配对字符串，完成 E2EE 绑定、等待 `PairCommitted` 确认、保存本地凭证并注册至 `hc`（若 `hc machine add` 失败则先恢复原绑定再回滚）。
 
 ```text
 Usage: herdr-relay connect add [OPTIONS] <PAIRING_STRING>
 
 Options:
       --name <NAME>       本地机器别名（默认取配对 JSON 中的 host）
-      --replace           机器名已存在时原地替换凭证并重连（用于被吊销后的重新配对）
+      --replace           机器名已存在时原地替换凭证并重连（用于被吊销后的重新配对；不允许跨主机覆盖其他别名）
       --json              输出 JSON 格式绑定信息
 ```
 
 #### `herdr-relay connect status`
-汇总 `$XDG_CONFIG_HOME/herdr-relay/bindings/*.json` 与本机 `hc machine ls --json` 状态（按 `--via` 中的 `binding_id` 匹配，兼容 `hc machine rename`），展示当前控制端管理的所有中继机器与 `connect.log` 路径（若用户曾手动执行 `hc machine rm`，对应条目状态显示为 `detached`）。
+汇总 `$XDG_CONFIG_HOME/herdr-relay/bindings/*.json` 与本机 `hc machine ls --json` 状态（按 `--via` 中的 `binding_id` 匹配，严格只读展示外部 `hc machine rename` 后的名称、远端 `HOST` 及 `DETAIL`），展示当前控制端管理的所有中继机器与 `connect.log` 路径（若用户曾手动执行 `hc machine rm`，对应条目状态显示为 `detached`；`hc` 不可用时显示 `hc_unavailable`）。
 
 ```text
 Usage: herdr-relay connect status [--json]
 ```
 
 ```text
-NAME         STATE        RELAY                    TLS PIN          CLIENT ID    BINDING
-devbox       connected    wss://203.0.113.10:8787  9f86d081...0a08  c_3c4d5e6f   b_1a2b3c4d
-gpu-server   needs_login  wss://10.20.0.5:8787     4b227777...e3a1  c_9e8f7a6b   b_5e6f7a8b
+NAME         HOST        STATE        RELAY                    TLS PIN          CLIENT ID    BINDING
+devbox       devbox      connected    wss://203.0.113.10:8787  9f86d081...0a08  c_3c4d5e6f   b_1a2b3c4d
+gpu-server   gpu-server  needs_login  wss://10.20.0.5:8787     4b227777...e3a1  c_9e8f7a6b   b_5e6f7a8b
 
 Log file: ~/.local/state/herdr-relay/logs/connect.log
 ```
+
+#### `herdr-relay connect rename <OLD_NAME> <NEW_NAME>`
+同步将中继托管的机器在 `hc`（若在线存在）与本地 `BindingFile` 中重命名为 `<NEW_NAME>`（支持 `--json` 输出）；禁止覆盖非 `herdr-relay` 托管的同名机器，若用户此前已在 `hc` 外部改名则需以当前 `hc` 名称作为 `<OLD_NAME>`。
 
 #### `herdr-relay connect rm <NAME>`
 删除本地 `bindings/<binding_id>.json`、调用 `hc machine rm <NAME>`（若已不存在则忽略），并在网络可达时尽最大努力通知远端清理该 `client_id`。

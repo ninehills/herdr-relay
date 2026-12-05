@@ -33,12 +33,13 @@ use herdr_relay_core::types::{
 };
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits, WsStream, WsTransport};
 use herdr_relay_host::cli::{
-    HostLoginIo, run_host_login_with_io, run_host_rename_to, run_host_revoke_to, run_host_status_to,
+    HostLoginIo, run_host_login_with_io, run_host_rename_to, run_host_revoke_to,
+    run_host_status_to, run_host_stop_to,
 };
 use herdr_relay_host::config::{
     HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRenameArgs, HostRevokeArgs, HostStatusArgs,
 };
-use herdr_relay_host::daemon::{RunningHostDaemon, start_daemon};
+use herdr_relay_host::daemon::{RunningHostDaemon, run_daemon_until_signal, start_daemon};
 use herdr_relay_host::error::HostError;
 use herdr_relay_host::ipc_client::send_request;
 use tokio::net::TcpListener;
@@ -423,6 +424,7 @@ async fn handle_relay_control(
             &ServerControlMsg::Error {
                 code: ErrorCode::AuthFailed,
                 message: "invalid access token".to_owned(),
+                client_id: None,
             },
         )
         .await?;
@@ -504,31 +506,18 @@ async fn handle_relay_host_msg(
             if let Ok(mut guard) = state.events.lock() {
                 guard.reconciles.push(active_client_ids);
             }
-            true
+            send_ctrl(
+                ws,
+                &ServerControlMsg::Reconciled {
+                    missing_client_ids: Vec::new(),
+                },
+            )
+            .await
+            .is_ok()
         }
         HostControlMsg::IssueCode => issue_test_code(ws).await,
         HostControlMsg::PairCommit { client_id } => {
-            let should_fail = state
-                .events
-                .lock()
-                .is_ok_and(|guard| guard.fail_pair_commit);
-            if should_fail {
-                return send_ctrl(
-                    ws,
-                    &ServerControlMsg::Error {
-                        code: ErrorCode::ClientRevoked,
-                        message: "pair commit rejected by relay".to_owned(),
-                    },
-                )
-                .await
-                .is_ok();
-            }
-            if let Ok(mut guard) = state.events.lock() {
-                guard.pair_commits.push(client_id.clone());
-            }
-            send_ctrl(ws, &ServerControlMsg::PairCommitted { client_id })
-                .await
-                .is_ok()
+            handle_relay_pair_commit(ws, state, client_id).await
         }
         HostControlMsg::RevokeClient { client_id } => {
             if let Ok(mut guard) = state.events.lock() {
@@ -544,12 +533,43 @@ async fn handle_relay_host_msg(
         }
         HostControlMsg::RenameHost { host_name } => {
             if let Ok(mut guard) = state.events.lock() {
-                guard.renamed_host_names.push(host_name);
+                guard.renamed_host_names.push(host_name.clone());
             }
-            true
+            send_ctrl(ws, &ServerControlMsg::HostRenamed { host_name })
+                .await
+                .is_ok()
         }
         HostControlMsg::Register { .. } => true,
     }
+}
+
+async fn handle_relay_pair_commit(
+    ws: &mut WsStream,
+    state: &Arc<RelayHarnessState>,
+    client_id: ClientId,
+) -> bool {
+    let should_fail = state
+        .events
+        .lock()
+        .is_ok_and(|guard| guard.fail_pair_commit);
+    if should_fail {
+        return send_ctrl(
+            ws,
+            &ServerControlMsg::Error {
+                code: ErrorCode::ClientRevoked,
+                message: "pair commit rejected by relay".to_owned(),
+                client_id: Some(client_id),
+            },
+        )
+        .await
+        .is_ok();
+    }
+    if let Ok(mut guard) = state.events.lock() {
+        guard.pair_commits.push(client_id.clone());
+    }
+    send_ctrl(ws, &ServerControlMsg::PairCommitted { client_id })
+        .await
+        .is_ok()
 }
 
 async fn issue_test_code(ws: &mut WsStream) -> bool {
@@ -890,6 +910,7 @@ async fn run_cli_login(
         relay_url: relay_url.to_string(),
         access_token: token.map(|val| SecretString::new(val.to_owned())),
         name: None,
+        trust_fp: None,
         json,
     };
     run_host_login_with_io(cli_cfg, args, login_io).await?;
@@ -1062,6 +1083,7 @@ async fn drain_session_output(
     let mut stderr = Vec::new();
     loop {
         match recv_subframe(ws, noise).await? {
+            SubFrame::HostMeta { .. } => {}
             SubFrame::Stdout(chunk) => stdout.extend_from_slice(&chunk),
             SubFrame::Stderr(chunk) => stderr.extend_from_slice(&chunk),
             SubFrame::Exit(code) => return Ok((stdout, stderr, code)),
@@ -1183,6 +1205,11 @@ async fn open_ready_sleep_session(
         },
     )
     .await?;
+    let meta = recv_subframe(&mut ws, &mut noise).await?;
+    ensure(
+        matches!(meta, SubFrame::HostMeta { .. }),
+        format!("expected initial HostMeta frame, got {meta:?}"),
+    )?;
     let first = recv_subframe(&mut ws, &mut noise).await?;
     ensure_eq(
         &first,
@@ -1529,6 +1556,7 @@ async fn run_cli_login_named(
         relay_url: relay_url.to_owned(),
         access_token: token.map(|val| SecretString::new(val.to_owned())),
         name: name.map(str::to_owned),
+        trust_fp: None,
         json,
     };
     run_host_login_with_io(cli_cfg, args, login_io).await?;
@@ -2061,4 +2089,166 @@ async fn verify_offline_rename(sandbox: &TestSandbox, cli_cfg: &HostCliConfig) -
         "offline persisted host_name",
     )?;
     verify_status_host_name_and_log(cli_cfg, "edge-node", false).await
+}
+
+async fn login_non_interactive(
+    cli_cfg: &HostCliConfig,
+    relay_url: &str,
+    token: &str,
+    name: &str,
+    trust_fp: SpkiFingerprint,
+    json: bool,
+) -> Result<String, HostError> {
+    let mut dummy_in = Cursor::new(Vec::<u8>::new());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_host_login_with_io(
+        cli_cfg,
+        HostLoginArgs {
+            relay_url: relay_url.to_owned(),
+            access_token: Some(SecretString::new(token.to_owned())),
+            name: Some(name.to_owned()),
+            trust_fp: Some(trust_fp),
+            json,
+        },
+        HostLoginIo {
+            is_tty: false,
+            prompt_in: &mut dummy_in,
+            stdout: &mut out,
+            stderr: &mut err,
+            prompt_password: || Ok(SecretString::new(String::new())),
+        },
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn assert_failed_non_interactive_logins(
+    sandbox: &TestSandbox,
+    cli_cfg: &HostCliConfig,
+    relay: &TestRelay,
+) -> TestResult {
+    let wrong_fp = SpkiFingerprint::from_bytes(random_bytes::<32>()?);
+    let url = relay.url.to_string();
+    let bad_fp = login_non_interactive(cli_cfg, &url, "tok-trust", "nope", wrong_fp, false).await;
+    ensure(bad_fp.is_err(), "wrong trust_fp must fail")?;
+    let bad_tok =
+        login_non_interactive(cli_cfg, &url, "wrong-tok", "nope", relay.spki_fp, false).await;
+    ensure(bad_tok.is_err(), "wrong token must fail")?;
+    let id_after_fail: HostIdentityFile = read_json(&host_identity_path(&sandbox.config_dir()))?;
+    ensure_eq(
+        &id_after_fail.host_name,
+        &None,
+        "failed login --name must not persist host_name",
+    )
+}
+
+#[tokio::test]
+async fn host_trust_fp_non_interactive_failed_login_atomic_and_stop() -> TestResult {
+    let sandbox = TestSandbox::new("trustfp")?;
+    let relay = TestRelay::start("tok-trust").await?;
+    let daemon_task = tokio::spawn(run_daemon_until_signal(
+        sandbox.daemon_config(PathBuf::from("/bin/cat")),
+    ));
+    let cli_cfg = sandbox.cli_config();
+    wait_until("daemon ready", || {
+        Ok(sandbox.socket_path().exists().then_some(()))
+    })
+    .await?;
+
+    assert_failed_non_interactive_logins(&sandbox, &cli_cfg, &relay).await?;
+    let ok_out = login_non_interactive(
+        &cli_cfg,
+        &relay.url.to_string(),
+        "tok-trust",
+        "trusted-box",
+        relay.spki_fp,
+        true,
+    )
+    .await?;
+    ensure(
+        ok_out.contains("trusted-box"),
+        "trust_fp login must succeed",
+    )?;
+
+    let mut stop_out = Vec::new();
+    run_host_stop_to(&cli_cfg, &mut stop_out).await?;
+    ensure(
+        String::from_utf8(stop_out)?.contains("stopped"),
+        "host stop must confirm stopped",
+    )?;
+    daemon_task.await??;
+
+    let daemon2 = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    daemon2.shutdown().await;
+    let mut stop_again = Vec::new();
+    run_host_stop_to(&cli_cfg, &mut stop_again).await?;
+    ensure(
+        String::from_utf8(stop_again)?.contains("not running"),
+        "second host stop must report not running",
+    )?;
+    relay.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_daemon_lock_prevents_second_instance_and_session_kills_process_group() -> TestResult {
+    let sandbox = TestSandbox::new("pglock")?;
+    let relay = TestRelay::start("tok-pg").await?;
+    let daemon = start_test_daemon(&sandbox, PathBuf::from("/bin/cat")).await?;
+    ensure(
+        start_test_daemon(&sandbox, PathBuf::from("/bin/cat"))
+            .await
+            .is_err(),
+        "second daemon on same socket must be rejected by DaemonLock",
+    )?;
+
+    let pairing = login_ipc(&sandbox, &relay, "tok-pg").await?;
+    let (client, _host_name) = pair_and_read_host_name(&relay, &pairing, "pg-ctrl").await?;
+    let (mut data_ws, mut noise) = open_data_session(&relay, &client).await?;
+
+    let pid_file = sandbox.dir.join("child_bg.pid");
+    let cmd = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+    send_subframe(&mut data_ws, &mut noise, &SubFrame::Open { cmd }).await?;
+    let meta = recv_subframe(&mut data_ws, &mut noise).await?;
+    ensure(
+        matches!(meta, SubFrame::HostMeta { .. }),
+        "first frame must be HostMeta",
+    )?;
+
+    wait_until("child pid file", || {
+        Ok(std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok()))
+    })
+    .await?;
+    let child_pid: u32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+
+    let mut rev_out = Vec::new();
+    run_host_revoke_to(
+        &sandbox.cli_config(),
+        HostRevokeArgs {
+            client_id: Some(client.client_id.to_string()),
+            relay_url: None,
+            codes: false,
+            all: false,
+        },
+        &mut rev_out,
+    )
+    .await?;
+
+    wait_until("descendant sleep killed", || {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        Ok((!alive).then_some(()))
+    })
+    .await?;
+
+    daemon.shutdown().await;
+    relay.stop().await;
+    Ok(())
 }

@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use herdr_relay_core::error::CoreError;
 use herdr_relay_core::logging::LogConfig;
-use herdr_relay_core::types::{SecretString, is_valid_machine_name};
+use herdr_relay_core::types::{
+    SecretString, SpkiFingerprint, is_valid_machine_name, normalize_machine_name,
+};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
 
 use crate::error::HostError;
@@ -89,6 +91,7 @@ pub struct HostLoginArgs {
     pub relay_url: String,
     pub access_token: Option<SecretString>,
     pub name: Option<String>,
+    pub trust_fp: Option<SpkiFingerprint>,
     pub json: bool,
 }
 
@@ -117,7 +120,7 @@ pub fn local_hostname() -> String {
         .and_then(|raw| raw.into_string().ok())
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "host".to_owned())
+        .map_or_else(|| "host".to_owned(), |name| normalize_machine_name(&name))
 }
 
 pub(crate) fn validate_host_name(name: &str) -> Result<(), HostError> {

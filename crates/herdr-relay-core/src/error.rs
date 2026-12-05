@@ -77,6 +77,9 @@ pub enum CoreError {
     #[error("connection closed: {0}")]
     Closed(&'static str),
 
+    #[error("connection closed (code {code}): {reason}")]
+    ClosedWithCode { code: u16, reason: String },
+
     #[error("invalid frame: {0}")]
     InvalidFrame(String),
 

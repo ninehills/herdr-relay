@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
@@ -12,11 +13,12 @@ use herdr_relay_core::protocol::{
 };
 use herdr_relay_core::types::{ClientId, HostId, SecretString, StreamId};
 use herdr_relay_core::ws::{
-    HeartbeatAction, HeartbeatState, WsHeartbeatConfig, WsStream, recv_json, send_json,
+    HeartbeatAction, HeartbeatState, WsHeartbeatConfig, WsStream, recv_json, send_json_timeout,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 use crate::state::{HostControlCommand, RelayState};
 
@@ -41,6 +43,7 @@ pub(super) struct BridgeStats {
 
 enum BridgeDataItem {
     Binary(Bytes, OwnedSemaphorePermit),
+    Close(Option<CloseFrame>),
 }
 
 struct ClientAuthReq {
@@ -95,7 +98,7 @@ pub(super) async fn handle_client_stream(
             ErrorCode::AuthFailed,
             "invalid_or_missing_client_msg",
         );
-        drop(ws.send(Message::Close(None)).await);
+        drop(tokio::time::timeout(timeout, ws.send(Message::Close(None))).await);
         return;
     };
 
@@ -129,15 +132,23 @@ pub(super) async fn handle_client_stream(
     }
 }
 
-async fn send_client_error(ws: &mut WsStream, code: ErrorCode, message: &str) {
+async fn send_client_error(ws: &mut WsStream, state: &RelayState, code: ErrorCode, message: &str) {
     let msg = ClientStreamServerMsg::Error {
         code,
         message: message.to_owned(),
     };
-    drop(send_json(ws, &msg).await);
+    let timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(send_json_timeout(ws, &msg, timeout).await);
 }
 
 async fn handle_client_revoke_self(mut ws: WsStream, state: Arc<RelayState>, req: &ClientAuthReq) {
+    let write_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
     match state.revoke_self(&req.host_id, &req.client_id, &req.reconnect_token) {
         Ok(()) => {
             if state.persist_state().await.is_err() {
@@ -152,7 +163,13 @@ async fn handle_client_revoke_self(mut ws: WsStream, state: Arc<RelayState>, req
                         ("code", &ErrorCode::AuthFailed),
                     ],
                 );
-                send_client_error(&mut ws, ErrorCode::AuthFailed, "failed to persist revoke").await;
+                send_client_error(
+                    &mut ws,
+                    &state,
+                    ErrorCode::AuthFailed,
+                    "failed to persist revoke",
+                )
+                .await;
             } else {
                 state.logger().info(
                     "relay.stream",
@@ -165,7 +182,9 @@ async fn handle_client_revoke_self(mut ws: WsStream, state: Arc<RelayState>, req
                         ("code", &"ok"),
                     ],
                 );
-                drop(send_json(&mut ws, &ClientStreamServerMsg::Ready).await);
+                drop(
+                    send_json_timeout(&mut ws, &ClientStreamServerMsg::Ready, write_timeout).await,
+                );
             }
         }
         Err(code) => {
@@ -180,10 +199,10 @@ async fn handle_client_revoke_self(mut ws: WsStream, state: Arc<RelayState>, req
                     ("code", &code),
                 ],
             );
-            send_client_error(&mut ws, code, "client revocation rejected").await;
+            send_client_error(&mut ws, &state, code, "client revocation rejected").await;
         }
     }
-    drop(ws.send(Message::Close(None)).await);
+    drop(tokio::time::timeout(write_timeout, ws.send(Message::Close(None))).await);
 }
 
 async fn reject_client_auth(
@@ -201,8 +220,12 @@ async fn reject_client_auth(
         code,
         reason,
     );
-    send_client_error(ws, code, reason).await;
-    drop(ws.send(Message::Close(None)).await);
+    send_client_error(ws, state, code, reason).await;
+    let close_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
 }
 
 async fn handle_client_auth(
@@ -286,7 +309,11 @@ async fn finish_client_data_bridge(
     cancel_rx: watch::Receiver<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    if send_json(&mut ws, &ClientStreamServerMsg::Ready)
+    let send_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    if send_json_timeout(&mut ws, &ClientStreamServerMsg::Ready, send_timeout)
         .await
         .is_err()
     {
@@ -377,6 +404,9 @@ async fn request_host_data_stream(
         Ok(stream) => Ok((stream_id, stream)),
         Err(code) => {
             state.cancel_pending_stream(&stream_id);
+            if code == ErrorCode::StreamTimeout {
+                drop(host_tx.try_send(HostControlCommand::ProbeLiveness));
+            }
             Err(code)
         }
     }
@@ -399,8 +429,12 @@ async fn reject_host_stream(
             ("reason", &log_reason),
         ],
     );
-    send_host_stream_error(ws, ErrorCode::AuthFailed, wire_msg).await;
-    drop(ws.send(Message::Close(None)).await);
+    send_host_stream_error(ws, state, ErrorCode::AuthFailed, wire_msg).await;
+    let close_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
 }
 
 pub(super) async fn handle_host_stream(
@@ -452,7 +486,7 @@ pub(super) async fn handle_host_stream(
         return;
     };
 
-    if send_json(&mut ws, &HostStreamServerMsg::Ready)
+    if send_json_timeout(&mut ws, &HostStreamServerMsg::Ready, timeout)
         .await
         .is_err()
     {
@@ -466,12 +500,21 @@ pub(super) async fn handle_host_stream(
     drop(responder.send(ws));
 }
 
-async fn send_host_stream_error(ws: &mut WsStream, code: ErrorCode, message: &str) {
+async fn send_host_stream_error(
+    ws: &mut WsStream,
+    state: &RelayState,
+    code: ErrorCode,
+    message: &str,
+) {
     let msg = HostStreamServerMsg::Error {
         code,
         message: message.to_owned(),
     };
-    drop(send_json(ws, &msg).await);
+    let timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(send_json_timeout(ws, &msg, timeout).await);
 }
 
 pub(super) async fn await_host_stream(
@@ -515,12 +558,16 @@ fn build_bridge_endpoints(buffer_bytes: usize) -> BridgeEndpoints {
     let (c_pong_in_tx, c_pong_in_rx) = mpsc::channel(CTRL_CHANNEL_CAP);
     let (h_pong_in_tx, h_pong_in_rx) = mpsc::channel(CTRL_CHANNEL_CAP);
 
+    let c_paused = Arc::new(AtomicBool::new(false));
+    let h_paused = Arc::new(AtomicBool::new(false));
+
     BridgeEndpoints {
         client_reader: ReaderChannels {
             peer_tx: tx_c2h,
             out_budget: Arc::new(Semaphore::new(buffer_bytes)),
             local_pong_out_tx: c_pong_out_tx,
             local_pong_in_tx: c_pong_in_tx,
+            paused_for_backpressure: Arc::clone(&c_paused),
             abort_tx: abort_tx.clone(),
             abort_rx: abort_rx.clone(),
         },
@@ -529,6 +576,7 @@ fn build_bridge_endpoints(buffer_bytes: usize) -> BridgeEndpoints {
             out_budget: Arc::new(Semaphore::new(buffer_bytes)),
             local_pong_out_tx: h_pong_out_tx,
             local_pong_in_tx: h_pong_in_tx,
+            paused_for_backpressure: Arc::clone(&h_paused),
             abort_tx: abort_tx.clone(),
             abort_rx: abort_rx.clone(),
         },
@@ -536,6 +584,7 @@ fn build_bridge_endpoints(buffer_bytes: usize) -> BridgeEndpoints {
             data_rx: rx_h2c,
             pong_out_rx: c_pong_out_rx,
             pong_in_rx: c_pong_in_rx,
+            reader_paused: c_paused,
             abort_tx: abort_tx.clone(),
             abort_rx: abort_rx.clone(),
         },
@@ -543,6 +592,7 @@ fn build_bridge_endpoints(buffer_bytes: usize) -> BridgeEndpoints {
             data_rx: rx_c2h,
             pong_out_rx: h_pong_out_rx,
             pong_in_rx: h_pong_in_rx,
+            reader_paused: h_paused,
             abort_tx: abort_tx.clone(),
             abort_rx,
         },
@@ -646,8 +696,24 @@ struct ReaderChannels {
     out_budget: Arc<Semaphore>,
     local_pong_out_tx: mpsc::Sender<Bytes>,
     local_pong_in_tx: mpsc::Sender<()>,
+    paused_for_backpressure: Arc<AtomicBool>,
     abort_tx: watch::Sender<bool>,
     abort_rx: watch::Receiver<bool>,
+}
+
+struct BackpressurePauseGuard<'a>(&'a AtomicBool);
+
+impl<'a> BackpressurePauseGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for BackpressurePauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 enum ReaderStep {
@@ -689,7 +755,10 @@ async fn process_reader_frame(
     params: BridgeParams,
 ) -> ReaderStep {
     match frame {
-        Message::Binary(payload) => forward_binary_frame(payload, ch, params).await,
+        Message::Binary(payload) => {
+            let _ = ch.local_pong_in_tx.try_send(()).ok();
+            forward_binary_frame(payload, ch, params).await
+        }
         Message::Ping(data) => {
             drop(ch.local_pong_out_tx.try_send(data));
             ReaderStep::Continue(0)
@@ -698,7 +767,14 @@ async fn process_reader_frame(
             let _ = ch.local_pong_in_tx.try_send(()).ok();
             ReaderStep::Continue(0)
         }
-        Message::Close(_) => ReaderStep::Stop("close_frame"),
+        Message::Close(close_frame) => {
+            let _sent = tokio::time::timeout(
+                Duration::from_millis(250),
+                ch.peer_tx.send(BridgeDataItem::Close(close_frame)),
+            )
+            .await;
+            ReaderStep::Stop("close_frame")
+        }
         Message::Text(_) | Message::Frame(_) => {
             signal_abort(&ch.abort_tx);
             ReaderStep::Stop("unexpected_frame")
@@ -717,6 +793,7 @@ async fn forward_binary_frame(
     }
     let payload_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
     let cost = u32::try_from(payload.len().clamp(1, params.buffer_bytes)).unwrap_or(u32::MAX);
+    let _pause_guard = BackpressurePauseGuard::enter(&ch.paused_for_backpressure);
     let permit_fut = Arc::clone(&ch.out_budget).acquire_many_owned(cost);
     let permit = tokio::select! {
         _ = ch.abort_rx.changed() => return ReaderStep::Stop("aborted"),
@@ -742,6 +819,7 @@ struct WriterChannels {
     data_rx: mpsc::Receiver<BridgeDataItem>,
     pong_out_rx: mpsc::Receiver<Bytes>,
     pong_in_rx: mpsc::Receiver<()>,
+    reader_paused: Arc<AtomicBool>,
     abort_tx: watch::Sender<bool>,
     abort_rx: watch::Receiver<bool>,
 }
@@ -799,6 +877,7 @@ async fn run_writer_step(
     tokio::pin!(sleep);
 
     tokio::select! {
+        biased;
         _ = ch.abort_rx.changed() => Some("aborted"),
         Some(()) = ch.pong_in_rx.recv() => {
             heartbeat.on_pong();
@@ -843,10 +922,25 @@ async fn handle_writer_data_item(
     close_timeout: Duration,
     write_timeout: Duration,
 ) -> Option<&'static str> {
-    let Some(BridgeDataItem::Binary(payload, permit)) = item else {
-        let _ = send_with_cancel(sink, Message::Close(None), close_timeout, &mut ch.abort_rx).await;
-        signal_abort(&ch.abort_tx);
-        return Some("eof");
+    let (payload, permit) = match item {
+        None => {
+            let _ =
+                send_with_cancel(sink, Message::Close(None), close_timeout, &mut ch.abort_rx).await;
+            signal_abort(&ch.abort_tx);
+            return Some("eof");
+        }
+        Some(BridgeDataItem::Close(close_frame)) => {
+            let _ = send_with_cancel(
+                sink,
+                Message::Close(close_frame),
+                close_timeout,
+                &mut ch.abort_rx,
+            )
+            .await;
+            signal_abort(&ch.abort_tx);
+            return Some("close_frame");
+        }
+        Some(BridgeDataItem::Binary(payload, permit)) => (payload, permit),
     };
     let ok = send_with_cancel(
         sink,
@@ -874,6 +968,11 @@ async fn maybe_fire_heartbeat(
         heartbeat.on_pong();
     }
     if Instant::now() < heartbeat.next_deadline() {
+        return None;
+    }
+    if ch.reader_paused.load(Ordering::Acquire) {
+        // Reader is blocked on downstream backpressure so inbound Pong frames cannot be drained.
+        heartbeat.on_pong();
         return None;
     }
     let reason = match heartbeat.on_deadline() {

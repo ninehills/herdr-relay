@@ -20,6 +20,10 @@ pub struct RelayStatusView {
     pub relay_fp: Option<SpkiFingerprint>,
     pub pending_codes: usize,
     pub next_code_exp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub reconnect_attempts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +66,7 @@ pub enum HostDaemonRequest {
         relay_url: Option<RelayUrl>,
     },
     RevokeAll,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +92,8 @@ pub enum HostDaemonResponse {
         host_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         log_file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
         relays: Vec<RelayStatusView>,
         clients: Vec<ClientStatusView>,
     },
@@ -100,6 +107,7 @@ pub enum HostDaemonResponse {
         revoked_relays: usize,
         revoked_codes: usize,
     },
+    ShutdownOk,
     Error {
         code: String,
         message: String,
@@ -152,6 +160,46 @@ where
     Ok(parsed)
 }
 
+#[derive(Debug)]
+pub struct DaemonLock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+pub fn acquire_daemon_lock(sock_path: &Path) -> Result<DaemonLock, CoreError> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::io;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    if let Some(parent) = sock_path.parent() {
+        crate::storage::ensure_dir_0700(parent)?;
+    }
+    let lock_path = daemon_lock_path(sock_path);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).mode(0o600);
+    let file = opts.open(&lock_path)?;
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
+    match file.try_lock() {
+        Ok(()) => Ok(DaemonLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(CoreError::Io(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "host daemon lock is already held",
+        ))),
+        Err(TryLockError::Error(err)) => Err(CoreError::Io(err)),
+    }
+}
+
+#[cfg(unix)]
+fn daemon_lock_path(sock_path: &Path) -> PathBuf {
+    sock_path.parent().map_or_else(
+        || PathBuf::from("daemon.lock"),
+        |parent| parent.join("daemon.lock"),
+    )
+}
+
+/// Bind the daemon Unix domain socket. Callers should hold a [`DaemonLock`] from
+/// [`acquire_daemon_lock`] before invoking this so concurrent startups cannot race
+/// over stale socket cleanup.
 #[cfg(unix)]
 pub fn bind_daemon_listener(sock_path: &Path) -> Result<tokio::net::UnixListener, CoreError> {
     use std::fs;
@@ -192,6 +240,13 @@ pub async fn send_daemon_request(
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| CoreError::Timeout("host daemon ipc request"))?
+}
+
+#[cfg(not(unix))]
+pub fn acquire_daemon_lock(_sock_path: &Path) -> Result<DaemonLock, CoreError> {
+    Err(CoreError::InvalidInput(
+        "daemon lock is unsupported on this platform".to_owned(),
+    ))
 }
 
 #[cfg(not(unix))]

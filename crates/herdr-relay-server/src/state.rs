@@ -27,7 +27,8 @@ pub(super) enum HostControlCommand {
         client_id: ClientId,
         code_hash: Option<String>,
     },
-    Shutdown,
+    ProbeLiveness,
+    Replaced,
 }
 
 #[derive(Debug)]
@@ -88,11 +89,12 @@ pub(super) struct RevokeClientOutcome {
     pub(super) cancelled_streams: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct ReconcileOutcome {
     pub(super) persisted_changed: bool,
     pub(super) revoked_count: usize,
     pub(super) cancelled_streams: usize,
+    pub(super) missing_client_ids: Vec<ClientId>,
 }
 
 #[derive(Debug)]
@@ -317,7 +319,7 @@ impl RelayState {
                     ("new_gen", &generation),
                 ],
             );
-            drop(old.tx.try_send(HostControlCommand::Shutdown));
+            drop(old.tx.try_send(HostControlCommand::Replaced));
             true
         } else {
             false
@@ -571,7 +573,7 @@ impl RelayState {
         host_id: &HostId,
         active_client_ids: &[ClientId],
     ) -> ReconcileOutcome {
-        let (persisted_changed, revoked_count, to_cancel) =
+        let (persisted_changed, revoked_count, missing_client_ids, to_cancel) =
             self.reconcile_host_inner(host_id, active_client_ids);
         let cancelled_streams = to_cancel.len();
         cancel_stream_entries(to_cancel);
@@ -579,6 +581,7 @@ impl RelayState {
             persisted_changed,
             revoked_count,
             cancelled_streams,
+            missing_client_ids,
         }
     }
 
@@ -586,10 +589,11 @@ impl RelayState {
         &self,
         host_id: &HostId,
         active_client_ids: &[ClientId],
-    ) -> (bool, usize, Vec<ActiveStreamEntry>) {
+    ) -> (bool, usize, Vec<ClientId>, Vec<ActiveStreamEntry>) {
         let active_set: HashSet<&ClientId> = active_client_ids.iter().collect();
         let mut inner = self.lock_inner();
         let mut revoked_ids = Vec::new();
+        let mut missing_client_ids = Vec::new();
         if let Some(host) = inner.persisted.hosts.get_mut(host_id) {
             revoked_ids.extend(
                 host.clients
@@ -597,7 +601,15 @@ impl RelayState {
                     .filter(|cid| !active_set.contains(*cid))
                     .cloned(),
             );
+            missing_client_ids.extend(
+                active_client_ids
+                    .iter()
+                    .filter(|cid| !host.clients.contains_key(*cid))
+                    .cloned(),
+            );
             host.clients.retain(|cid, _| active_set.contains(cid));
+        } else {
+            missing_client_ids.extend(active_client_ids.iter().cloned());
         }
         let persisted_changed = !revoked_ids.is_empty();
         let stale_uncommitted: Vec<ClientId> = inner
@@ -621,7 +633,12 @@ impl RelayState {
                 .unwrap_or_default();
             cancelled.extend(entries);
         }
-        (persisted_changed, revoked_count, cancelled)
+        (
+            persisted_changed,
+            revoked_count,
+            missing_client_ids,
+            cancelled,
+        )
     }
 
     pub(crate) fn register_pending_stream(

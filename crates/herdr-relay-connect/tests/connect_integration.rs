@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,8 +10,8 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use herdr_relay_connect::{
     ConnectConfig, ConnectError, ConnectStatusReport, PairOptions, PairResult, build_via_target,
     collect_connect_status, dial_with_io, extract_binding_id_from_via_target, format_pair_result,
-    format_status_report, hc_machine_login, hc_machine_ls, hc_machine_rm, pair_machine,
-    run_connect_rm,
+    format_status_report, hc_machine_login, hc_machine_ls, hc_machine_rename, hc_machine_rm,
+    pair_machine, run_connect_rename, run_connect_rm,
 };
 use herdr_relay_core::base62::encode_pairing;
 use herdr_relay_core::crypto::{
@@ -21,7 +21,7 @@ use herdr_relay_core::error::{CoreError, ErrorCode};
 use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::protocol::{
     ClientStreamMsg, ClientStreamServerMsg, PATH_CLIENT_STREAM, PATH_PAIR, PairClientMsg,
-    PairServerMsg, SubFrame, chunk_subframes,
+    PairServerMsg, SubFrame, WS_CLOSE_AUTH_FAILED, chunk_subframes,
 };
 use herdr_relay_core::storage::{
     BindingFile, STORAGE_VERSION, binding_path, bindings_dir, list_bindings, now_unix,
@@ -34,8 +34,8 @@ use herdr_relay_core::types::{
     SecretBytes32, SecretString, SpkiFingerprint,
 };
 use herdr_relay_core::ws::{
-    WsHeartbeatConfig, WsLimits, WsStream, WsTransport, recv_binary, recv_json, send_binary,
-    send_json,
+    WsHeartbeatConfig, WsLimits, WsStream, WsTransport, close_frame, recv_binary, recv_json,
+    send_binary, send_json,
 };
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
@@ -105,7 +105,21 @@ fn write_hc_harness(
         "#!/bin/sh\n\
          echo \"$*\" >> '{}'\n\
          STATE_FILE='{}'\n\
+         STATE_DIR=\"${{STATE_FILE}}.d\"\n\
          LOGIN_STATE='{}'\n\
+         FAIL_ADD=\"${{STATE_FILE}}.fail_add\"\n\
+         mkdir -p \"$STATE_DIR\"\n\
+         sync_file() {{\n\
+           printf '{{\"machines\":[' > \"$STATE_FILE\"\n\
+           first=1\n\
+           for f in \"$STATE_DIR\"/*.json; do\n\
+             [ -f \"$f\" ] || continue\n\
+             if [ \"$first\" = 0 ]; then printf ',' >> \"$STATE_FILE\"; fi\n\
+             first=0\n\
+             cat \"$f\" >> \"$STATE_FILE\"\n\
+           done\n\
+           printf ']}}\\n' >> \"$STATE_FILE\"\n\
+         }}\n\
          if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"ls\" ]; then\n\
            if [ -f \"$STATE_FILE\" ]; then\n\
              cat \"$STATE_FILE\"\n\
@@ -115,14 +129,38 @@ fn write_hc_harness(
            exit 0\n\
          fi\n\
          if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"add\" ]; then\n\
+           if [ -f \"$FAIL_ADD\" ]; then\n\
+             echo '{{\"kind\":\"add_failed\",\"message\":\"injected add failure\"}}' >&2\n\
+             exit 1\n\
+           fi\n\
            NAME=\"$4\"\n\
            VIA=\"$6\"\n\
-           printf '{{\"machines\":[{{\"name\":\"%s\",\"state\":\"connected\",\"via\":true,\"target\":\"%s\",\"id\":\"0123456789abcdef0123456789abcdef\",\"host\":\"devbox\",\"version\":\"0.1.23\"}}]}}\\n' \"$NAME\" \"$VIA\" > \"$STATE_FILE\"\n\
+           printf '{{\"name\":\"%s\",\"state\":\"connected\",\"via\":true,\"target\":\"%s\",\"id\":\"0123456789abcdef0123456789abcdef\",\"host\":\"devbox\",\"version\":\"0.1.23\"}}' \"$NAME\" \"$VIA\" > \"$STATE_DIR/$NAME.json\"\n\
+           sync_file\n\
            printf '{{\"name\":\"%s\",\"via\":true,\"target\":\"%s\",\"id\":\"0123456789abcdef0123456789abcdef\",\"host\":\"devbox\",\"version\":\"0.1.23\"}}\\n' \"$NAME\" \"$VIA\"\n\
            exit 0\n\
          fi\n\
+         if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"rename\" ]; then\n\
+           OLD=\"$3\"\n\
+           NEW=\"$4\"\n\
+           if [ -f \"$STATE_DIR/$OLD.json\" ]; then\n\
+             sed \"s/\\\"name\\\":\\\"$OLD\\\"/\\\"name\\\":\\\"$NEW\\\"/\" \"$STATE_DIR/$OLD.json\" > \"$STATE_DIR/$NEW.json\"\n\
+             rm -f \"$STATE_DIR/$OLD.json\"\n\
+             sync_file\n\
+             printf '{{\"name\":\"%s\"}}\\n' \"$NEW\"\n\
+             exit 0\n\
+           fi\n\
+           echo '{{\"kind\":\"machine_unknown\",\"message\":\"unknown machine\"}}' >&2\n\
+           exit 4\n\
+         fi\n\
          if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"rm\" ]; then\n\
            NAME=\"$3\"\n\
+           if [ -f \"$STATE_DIR/$NAME.json\" ]; then\n\
+             rm -f \"$STATE_DIR/$NAME.json\"\n\
+             sync_file\n\
+             printf '{{\"removed\":\"%s\"}}\\n' \"$NAME\"\n\
+             exit 0\n\
+           fi\n\
            if [ -f \"$STATE_FILE\" ] && grep -q \"\\\"name\\\":\\\"$NAME\\\"\" \"$STATE_FILE\"; then\n\
              echo '{{\"machines\":[]}}' > \"$STATE_FILE\"\n\
              printf '{{\"removed\":\"%s\"}}\\n' \"$NAME\"\n\
@@ -152,10 +190,12 @@ enum StreamBehavior {
     ImmediateOutputExit { stdout_text: String, exit_code: i32 },
     RelayError(ErrorCode),
     RejectNoiseBeforeMsg2,
+    CloseCleanBeforeMsg2,
     DropSocketBeforeMsg2,
     ObserveUnbind,
     OfflineThenRevokeSelf,
     DropPongs,
+    SendHostMetaThenEcho { new_host_name: String },
 }
 
 struct TestRelayState {
@@ -167,6 +207,7 @@ struct TestRelayState {
     host_name: String,
     pair_hits: AtomicUsize,
     pair_error: Option<ErrorCode>,
+    drop_before_pair_committed: AtomicBool,
     paired_cpk: Mutex<Option<KeyBytes32>>,
     paired_client_id: Mutex<Option<ClientId>>,
     stream_behavior: Mutex<StreamBehavior>,
@@ -191,6 +232,7 @@ impl TestRelayState {
             host_name: "remote-devbox".to_owned(),
             pair_hits: AtomicUsize::new(0),
             pair_error: None,
+            drop_before_pair_committed: AtomicBool::new(false),
             paired_cpk: Mutex::new(None),
             paired_client_id: Mutex::new(None),
             stream_behavior: Mutex::new(stream_behavior),
@@ -305,8 +347,14 @@ async fn handle_pair_ws(mut ws: WsStream, state: Arc<TestRelayState>) -> TestRes
         SubFrame::decode(&ack_plain)? == SubFrame::PairAck,
         "expected PairAck",
     )?;
+    if state.drop_before_pair_committed.load(Ordering::SeqCst) {
+        drop(ws.close(None).await);
+        return Ok(());
+    }
     *state.paired_cpk.lock().await = Some(cpk);
     *state.paired_client_id.lock().await = Some(client_id);
+    let committed_ct = noise.encrypt(&SubFrame::PairCommitted.encode()?)?;
+    send_binary(&mut ws, committed_ct).await?;
     drop(ws.close(None).await);
     Ok(())
 }
@@ -417,8 +465,8 @@ async fn run_immediate_exit_session(
 }
 
 async fn run_post_handshake_behavior(
-    ws: WsStream,
-    noise: herdr_relay_core::crypto::NoiseSession,
+    mut ws: WsStream,
+    mut noise: herdr_relay_core::crypto::NoiseSession,
     state: Arc<TestRelayState>,
     behavior: StreamBehavior,
 ) -> TestResult {
@@ -433,10 +481,61 @@ async fn run_post_handshake_behavior(
         } => run_immediate_exit_session(ws, noise, stdout_text, exit_code).await,
         StreamBehavior::ObserveUnbind => run_unbind_session(ws, noise, state).await,
         StreamBehavior::DropPongs => run_drop_pongs_session(ws, noise).await,
+        StreamBehavior::SendHostMetaThenEcho { new_host_name } => {
+            let ct = noise.encrypt(
+                &SubFrame::HostMeta {
+                    host_name: new_host_name,
+                }
+                .encode()?,
+            )?;
+            send_binary(&mut ws, ct).await?;
+            run_echo_session(ws, noise, state, 0, String::new()).await
+        }
         StreamBehavior::RelayError(_)
         | StreamBehavior::RejectNoiseBeforeMsg2
+        | StreamBehavior::CloseCleanBeforeMsg2
         | StreamBehavior::DropSocketBeforeMsg2
         | StreamBehavior::OfflineThenRevokeSelf => Ok(()),
+    }
+}
+
+async fn handle_pre_handshake_behavior(
+    ws: &mut WsStream,
+    behavior: &StreamBehavior,
+) -> Option<TestResult> {
+    match behavior {
+        StreamBehavior::RelayError(code) => {
+            Some(send_stream_error(ws, *code, &format!("simulated {code}")).await)
+        }
+        StreamBehavior::OfflineThenRevokeSelf => {
+            Some(send_stream_error(ws, ErrorCode::HostOffline, "host offline").await)
+        }
+        StreamBehavior::Echo { .. }
+        | StreamBehavior::ImmediateOutputExit { .. }
+        | StreamBehavior::RejectNoiseBeforeMsg2
+        | StreamBehavior::CloseCleanBeforeMsg2
+        | StreamBehavior::DropSocketBeforeMsg2
+        | StreamBehavior::ObserveUnbind
+        | StreamBehavior::DropPongs
+        | StreamBehavior::SendHostMetaThenEcho { .. } => None,
+    }
+}
+
+async fn handle_msg1_behavior(ws: &mut WsStream, behavior: &StreamBehavior) -> bool {
+    match behavior {
+        StreamBehavior::RejectNoiseBeforeMsg2 => {
+            drop(
+                ws.send(close_frame(WS_CLOSE_AUTH_FAILED, "auth_failed"))
+                    .await,
+            );
+            true
+        }
+        StreamBehavior::CloseCleanBeforeMsg2 => {
+            drop(ws.close(None).await);
+            true
+        }
+        StreamBehavior::DropSocketBeforeMsg2 => true,
+        _ => false,
     }
 }
 
@@ -450,29 +549,13 @@ async fn handle_client_stream_ws(mut ws: WsStream, state: Arc<TestRelayState>) -
     }
 
     let behavior = state.stream_behavior.lock().await.clone();
-    match &behavior {
-        StreamBehavior::RelayError(code) => {
-            return send_stream_error(&mut ws, *code, &format!("simulated {code}")).await;
-        }
-        StreamBehavior::OfflineThenRevokeSelf => {
-            return send_stream_error(&mut ws, ErrorCode::HostOffline, "host offline").await;
-        }
-        StreamBehavior::Echo { .. }
-        | StreamBehavior::ImmediateOutputExit { .. }
-        | StreamBehavior::RejectNoiseBeforeMsg2
-        | StreamBehavior::DropSocketBeforeMsg2
-        | StreamBehavior::ObserveUnbind
-        | StreamBehavior::DropPongs => {}
+    if let Some(res) = handle_pre_handshake_behavior(&mut ws, &behavior).await {
+        return res;
     }
 
     send_json(&mut ws, &ClientStreamServerMsg::Ready).await?;
     let msg1 = recv_binary(&mut ws, Duration::from_secs(5)).await?;
-    if matches!(behavior, StreamBehavior::RejectNoiseBeforeMsg2) {
-        drop(ws.close(None).await);
-        return Ok(());
-    }
-    if matches!(behavior, StreamBehavior::DropSocketBeforeMsg2) {
-        drop(ws);
+    if handle_msg1_behavior(&mut ws, &behavior).await {
         return Ok(());
     }
 
@@ -992,6 +1075,68 @@ async fn dial_empty_stdin(
     Ok((code, String::from_utf8(err)?))
 }
 
+async fn assert_dial_error_case(
+    config: &ConnectConfig,
+    binding_id: &BindingId,
+    expect_auth: bool,
+    desc: &str,
+) -> TestResult {
+    let (code, err) = dial_empty_stdin(config, binding_id).await?;
+    let ok = code == 255 && (err.contains("Permission denied (publickey)") == expect_auth);
+    check(ok, desc)
+}
+
+async fn verify_error_case(
+    config: &ConnectConfig,
+    state: &TestRelayState,
+    behavior: StreamBehavior,
+    binding_id: &BindingId,
+    expect_auth: bool,
+    desc: &str,
+) -> TestResult {
+    *state.stream_behavior.lock().await = behavior;
+    assert_dial_error_case(config, binding_id, expect_auth, desc).await
+}
+
+async fn verify_all_error_cases(
+    config: &ConnectConfig,
+    state: &TestRelayState,
+    good_id: &BindingId,
+    bad_tls_id: &BindingId,
+) -> TestResult {
+    let cases = [
+        (
+            StreamBehavior::RelayError(ErrorCode::ClientRevoked),
+            true,
+            "client_revoked -> needs_login",
+        ),
+        (
+            StreamBehavior::RejectNoiseBeforeMsg2,
+            true,
+            "4001 -> needs_login",
+        ),
+        (
+            StreamBehavior::CloseCleanBeforeMsg2,
+            false,
+            "Close(None) != needs_login",
+        ),
+        (
+            StreamBehavior::DropSocketBeforeMsg2,
+            false,
+            "drop != needs_login",
+        ),
+        (
+            StreamBehavior::RelayError(ErrorCode::HostOffline),
+            false,
+            "offline != needs_login",
+        ),
+    ];
+    for (behavior, expect_auth, desc) in cases {
+        verify_error_case(config, state, behavior, good_id, expect_auth, desc).await?;
+    }
+    assert_dial_error_case(config, bad_tls_id, false, "TLS mismatch != needs_login").await
+}
+
 #[tokio::test]
 async fn dial_auth_vs_transport_errors_and_heartbeat_timeout() -> TestResult {
     let tmp = TempDir::new()?;
@@ -1001,45 +1146,19 @@ async fn dial_auth_vs_transport_errors_and_heartbeat_timeout() -> TestResult {
         PathBuf::from("hc"),
         PathBuf::from("herdr-relay"),
     );
-
     let state = TestRelayState::new(StreamBehavior::RelayError(ErrorCode::ClientRevoked))?;
     let server = start_test_relay(Arc::clone(&state)).await?;
     let wrong_fp = SpkiFingerprint::from_bytes(random_bytes::<32>()?);
     let bad_tls_binding = make_saved_binding(&cfg_dir, &server, "bad-tls", Some(wrong_fp)).await?;
     let binding = make_saved_binding(&cfg_dir, &server, "devbox", Some(server.spki_fp)).await?;
 
-    let (code_rev, err_rev) = dial_empty_stdin(&config, &binding.binding_id).await?;
-    check(
-        code_rev == 255 && err_rev.contains("Permission denied (publickey)"),
-        "client_revoked must trigger needs_login",
-    )?;
-
-    *state.stream_behavior.lock().await = StreamBehavior::RejectNoiseBeforeMsg2;
-    let (code_e2ee, err_e2ee) = dial_empty_stdin(&config, &binding.binding_id).await?;
-    check(
-        code_e2ee == 255 && err_e2ee.contains("Permission denied (publickey)"),
-        "E2EE reject must trigger needs_login",
-    )?;
-
-    *state.stream_behavior.lock().await = StreamBehavior::DropSocketBeforeMsg2;
-    let (code_drop, err_drop) = dial_empty_stdin(&config, &binding.binding_id).await?;
-    check(
-        code_drop == 255 && !err_drop.contains("Permission denied"),
-        "abrupt transport drop before msg2 must not trigger needs_login",
-    )?;
-
-    *state.stream_behavior.lock().await = StreamBehavior::RelayError(ErrorCode::HostOffline);
-    let (code_off, err_off) = dial_empty_stdin(&config, &binding.binding_id).await?;
-    check(
-        code_off == 255 && !err_off.contains("Permission denied"),
-        "host_offline must map to unreachable",
-    )?;
-
-    let (code_tls, err_tls) = dial_empty_stdin(&config, &bad_tls_binding.binding_id).await?;
-    check(
-        code_tls == 255 && !err_tls.contains("Permission denied"),
-        "TLS mismatch must map to unreachable",
-    )?;
+    verify_all_error_cases(
+        &config,
+        &state,
+        &binding.binding_id,
+        &bad_tls_binding.binding_id,
+    )
+    .await?;
 
     *state.stream_behavior.lock().await = StreamBehavior::DropPongs;
     config.heartbeat = WsHeartbeatConfig::new(Duration::from_millis(80), Duration::from_millis(80));
@@ -1058,7 +1177,6 @@ async fn dial_auth_vs_transport_errors_and_heartbeat_timeout() -> TestResult {
         code_hb == 255 && String::from_utf8(err_hb)?.contains("heartbeat timed out"),
         "heartbeat timeout must exit 255",
     )?;
-
     server.stop();
     Ok(())
 }
@@ -1626,7 +1744,7 @@ async fn hc_machine_rename_status_replace_and_rm() -> TestResult {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn hc_machine_rename_rm_by_old_name_cleans_live_hc_entry() -> TestResult {
+async fn hc_machine_rename_safe_reuse_and_rm() -> TestResult {
     let tmp = TempDir::new()?;
     let cfg_dir = tmp.path().join("cfg");
     let state_path = tmp.path().join("hc-state.json");
@@ -1647,21 +1765,167 @@ async fn hc_machine_rename_rm_by_old_name_cleans_live_hc_entry() -> TestResult {
     let pairing = server.pairing_string(Some(server.spki_fp), "oldbox", now_unix() + 600)?;
 
     let first = pair_machine(&config, &pairing, &plain_pair_opts(None, false, false)).await?;
-    let original_via = build_via_target(&config.self_exe, &first.binding_id);
-    write_renamed_hc_state(&state_path, "newbox", "connected", &original_via)?;
+    hc_machine_rename(&hc_bin, "oldbox", "newbox").await?;
 
-    let rm_res = run_connect_rm(&config, "oldbox").await?;
+    let stale_rm = run_connect_rm(&config, "oldbox").await;
     check(
-        rm_res.removed_binding == Some(first.binding_id.clone()) && rm_res.removed_hc_machine,
-        "connect rm <old_name> must resolve and remove renamed live hc machine",
+        matches!(stale_rm, Err(ConnectError::BindingNotFound(ref msg)) if msg.contains("newbox")),
+        "connect rm <old_name> must refuse to remove live renamed machine",
+    )?;
+
+    let state2 = TestRelayState::new(StreamBehavior::ObserveUnbind)?;
+    let server2 = start_test_relay(Arc::clone(&state2)).await?;
+    let pairing2 = server2.pairing_string(Some(server2.spki_fp), "oldbox", now_unix() + 600)?;
+    let second = pair_machine(&config, &pairing2, &plain_pair_opts(None, false, false)).await?;
+    check(
+        second.binding_id != first.binding_id && second.machine_name == "oldbox",
+        "reusing old name for a new host must create a distinct binding",
+    )?;
+
+    let rm_new = run_connect_rm(&config, "newbox").await?;
+    check(
+        rm_new.removed_binding == Some(first.binding_id.clone())
+            && !binding_path(&cfg_dir, &first.binding_id).exists()
+            && binding_path(&cfg_dir, &second.binding_id).exists()
+            && hc_machine_ls(&hc_bin).await?.len() == 1,
+        "connect rm <new_name> must remove only the renamed binding",
+    )?;
+
+    server2.stop();
+    server.stop();
+    Ok(())
+}
+
+async fn assert_host_meta_silent_update(
+    config: &ConnectConfig,
+    cfg_dir: &Path,
+    binding_id: &BindingId,
+) -> TestResult {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit = dial_with_io(
+        config,
+        binding_id,
+        Some("echo hi".to_owned()),
+        b"ping".as_slice(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    check(
+        exit == 0 && out == b"ping" && err.is_empty(),
+        "HostMeta must not pollute stdio",
     )?;
     check(
-        !binding_path(&cfg_dir, &first.binding_id).exists(),
-        "binding file must be removed",
+        BindingFile::load(cfg_dir, binding_id)?.host_name == "renamed-host",
+        "HostMeta must silently update BindingFile.host_name",
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pair_drop_before_commit_host_meta_connect_rename_and_hc_unavailable() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cfg_dir = tmp.path().join("cfg");
+    let state_path = tmp.path().join("hc-state.json");
+    let hc_bin = write_hc_harness(
+        tmp.path(),
+        &tmp.path().join("hc.log"),
+        &state_path,
+        "connected",
     )?;
+    let mut config = make_config(cfg_dir.clone(), hc_bin, PathBuf::from("/opt/herdr-relay"));
+
+    let state = TestRelayState::new(StreamBehavior::SendHostMetaThenEcho {
+        new_host_name: "renamed-host".to_owned(),
+    })?;
+    state
+        .drop_before_pair_committed
+        .store(true, Ordering::SeqCst);
+    let server = start_test_relay(Arc::clone(&state)).await?;
+    let pairing = server.pairing_string(Some(server.spki_fp), "alpha", now_unix() + 600)?;
     check(
-        hc_machine_ls(&hc_bin).await?.is_empty(),
-        "renamed hc machine must be removed",
+        pair_machine(&config, &pairing, &plain_pair_opts(None, false, false))
+            .await
+            .is_err()
+            && list_bindings(&cfg_dir)?.is_empty(),
+        "pair closed before PairCommitted must fail without saving binding",
+    )?;
+
+    state
+        .drop_before_pair_committed
+        .store(false, Ordering::SeqCst);
+    let paired = pair_machine(&config, &pairing, &plain_pair_opts(None, false, false)).await?;
+    assert_host_meta_silent_update(&config, &cfg_dir, &paired.binding_id).await?;
+
+    let renamed = run_connect_rename(&config, "alpha", "beta", true).await?;
+    check(
+        renamed.contains("beta")
+            && BindingFile::load(&cfg_dir, &paired.binding_id)?.machine_name == "beta",
+        "connect rename must update binding and hc",
+    )?;
+
+    config.hc_bin = tmp.path().join("nonexistent-hc");
+    let unavail = collect_connect_status(&config).await?;
+    check(
+        !unavail.hc_available
+            && unavail
+                .machines
+                .first()
+                .is_some_and(|m| m.state == "hc_unavailable"),
+        "missing hc binary must report hc_unavailable",
+    )?;
+    server.stop();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pair_same_hpk_guard_alias_preservation_and_add_rollback() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cfg_dir = tmp.path().join("cfg");
+    let state_path = tmp.path().join("hc-state.json");
+    let hc_bin = write_hc_harness(
+        tmp.path(),
+        &tmp.path().join("hc.log"),
+        &state_path,
+        "connected",
+    )?;
+    let config = make_config(cfg_dir.clone(), hc_bin, PathBuf::from("/opt/herdr-relay"));
+
+    let state = TestRelayState::new(StreamBehavior::ObserveUnbind)?;
+    let server = start_test_relay(Arc::clone(&state)).await?;
+    let p_initial = server.pairing_string(Some(server.spki_fp), "host-one", now_unix() + 600)?;
+    let first = pair_machine(
+        &config,
+        &p_initial,
+        &plain_pair_opts(Some("my-alias"), false, false),
+    )
+    .await?;
+
+    let p_renamed = server.pairing_string(Some(server.spki_fp), "host-two", now_unix() + 600)?;
+    let dup = pair_machine(&config, &p_renamed, &plain_pair_opts(None, false, false)).await;
+    check(
+        matches!(dup, Err(ConnectError::MachineAlreadyBound { ref name, .. }) if name == "my-alias"),
+        "same hpk without --replace/--name must block locally",
+    )?;
+
+    let replaced = pair_machine(&config, &p_renamed, &plain_pair_opts(None, true, false)).await?;
+    check(
+        replaced.binding_id == first.binding_id && replaced.machine_name == "my-alias",
+        "bare --replace after host rename must preserve local alias",
+    )?;
+
+    fs::write(format!("{}.fail_add", state_path.display()), b"1")?;
+    let rollback_err = pair_machine(
+        &config,
+        &p_renamed,
+        &plain_pair_opts(Some("other-box"), false, false),
+    )
+    .await;
+    check(
+        rollback_err.is_err() && list_bindings(&cfg_dir)?.len() == 1,
+        "failed hc machine add must roll back newly saved binding",
     )?;
 
     server.stop();

@@ -158,6 +158,25 @@ pub async fn hc_machine_rm(hc_bin: &Path, name: &str) -> Result<bool, ConnectErr
     })
 }
 
+pub async fn hc_machine_rename(
+    hc_bin: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), ConnectError> {
+    let output = Command::new(hc_bin)
+        .args(["machine", "rename", old_name, new_name, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(ConnectError::HcCommand {
+            command: format!("machine rename {old_name} {new_name}"),
+            message: format_hc_failure(&output),
+        });
+    }
+    Ok(())
+}
+
 pub async fn hc_machine_login(hc_bin: &Path, name: &str) -> Result<HcMachineView, ConnectError> {
     // Inherit stdin so hc sees the controlling terminal while stdout JSON is captured.
     let output = Command::new(hc_bin)

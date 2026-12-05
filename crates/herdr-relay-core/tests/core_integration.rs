@@ -13,8 +13,8 @@ use herdr_relay_core::crypto::{
 };
 use herdr_relay_core::error::{CoreError, ErrorCode};
 use herdr_relay_core::ipc::{
-    ClientStatusView, HostDaemonRequest, HostDaemonResponse, RelayStatusView, bind_daemon_listener,
-    read_ipc_frame, send_daemon_request, write_ipc_frame,
+    ClientStatusView, HostDaemonRequest, HostDaemonResponse, RelayStatusView, acquire_daemon_lock,
+    bind_daemon_listener, read_ipc_frame, send_daemon_request, write_ipc_frame,
 };
 use herdr_relay_core::logging::{LogConfig, LogLevel, Logger, env_flag_true};
 use herdr_relay_core::protocol::{
@@ -622,12 +622,15 @@ async fn serve_ipc_once(
             host_id: host_id.clone(),
             host_name: Some("devbox".to_owned()),
             log_file: Some(PathBuf::from("/tmp/host.log")),
+            pid: Some(42),
             relays: vec![RelayStatusView {
                 relay_url: relay_url.clone(),
                 state: "connected".to_owned(),
                 relay_fp: None,
                 pending_codes: 0,
                 next_code_exp: None,
+                last_error: None,
+                reconnect_attempts: 0,
             }],
             clients: vec![ClientStatusView {
                 client_id: client_id.clone(),
@@ -696,6 +699,7 @@ async fn unix_ipc_daemon_socket_roundtrip() -> Result<(), CoreError> {
             host_id: ref got_host,
             host_name: ref got_name,
             log_file: ref got_log,
+            pid: _,
             ref relays,
             ref clients,
         } if *got_host == host_id
@@ -1188,5 +1192,57 @@ fn storage_write_atomic_0644_and_log_paths() -> Result<(), CoreError> {
         connect_log_path(&state) == state.join("logs").join("connect.log"),
         "connect_log_path",
     )?;
+    Ok(())
+}
+
+#[test]
+fn subframe_pair_committed_host_meta_and_server_control_roundtrip() -> Result<(), CoreError> {
+    let committed = SubFrame::PairCommitted;
+    check(
+        SubFrame::decode(&committed.encode()?)? == committed,
+        "PairCommitted subframe roundtrip",
+    )?;
+    let meta = SubFrame::HostMeta {
+        host_name: "prodbox".to_owned(),
+    };
+    check(
+        SubFrame::decode(&meta.encode()?)? == meta,
+        "HostMeta subframe roundtrip",
+    )?;
+
+    let cid = ClientId::generate()?;
+    let renamed = ServerControlMsg::HostRenamed {
+        host_name: "prodbox".to_owned(),
+    };
+    let renamed_rt: ServerControlMsg = serde_json::from_str(&serde_json::to_string(&renamed)?)?;
+    check(
+        matches!(renamed_rt, ServerControlMsg::HostRenamed { ref host_name } if host_name == "prodbox"),
+        "HostRenamed roundtrip",
+    )?;
+
+    let reconciled = ServerControlMsg::Reconciled {
+        missing_client_ids: vec![cid.clone()],
+    };
+    let reconciled_rt: ServerControlMsg =
+        serde_json::from_str(&serde_json::to_string(&reconciled)?)?;
+    check(
+        matches!(reconciled_rt, ServerControlMsg::Reconciled { ref missing_client_ids } if missing_client_ids == &[cid]),
+        "Reconciled roundtrip",
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_lock_is_exclusive_until_dropped() -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("daemon.sock");
+    let lock = acquire_daemon_lock(&sock)?;
+    check(
+        acquire_daemon_lock(&sock).is_err(),
+        "second daemon lock must fail while first is held",
+    )?;
+    drop(lock);
+    let _relock = acquire_daemon_lock(&sock)?;
     Ok(())
 }

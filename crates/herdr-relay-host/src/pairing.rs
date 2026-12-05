@@ -3,12 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use herdr_relay_core::crypto::{NoiseSession, PairMsg1, PairMsg2, PairResponder};
-use herdr_relay_core::error::CoreError;
 use herdr_relay_core::logging::Logger;
 use herdr_relay_core::protocol::{HostControlMsg, SubFrame};
 use herdr_relay_core::storage::{AuthorizedClient, now_unix};
 use herdr_relay_core::types::{ClientId, KeyBytes32, SecretBytes32, SecretString, StreamId};
-use herdr_relay_core::ws::{WsStream, recv_binary, send_binary};
+use herdr_relay_core::ws::{WsStream, recv_binary, send_binary_timeout};
 
 use crate::config::HostDaemonConfig;
 use crate::error::HostError;
@@ -105,6 +104,17 @@ async fn commit_paired_client(
             ("stream_id", &args.stream_id),
         ],
     );
+    send_pair_committed(ws, noise, close_timeout).await;
+}
+
+async fn send_pair_committed(ws: &mut WsStream, noise: &mut NoiseSession, timeout: Duration) {
+    let Ok(plain) = SubFrame::PairCommitted.encode() else {
+        return;
+    };
+    let Ok(cipher) = noise.encrypt(&plain) else {
+        return;
+    };
+    drop(send_binary_timeout(ws, cipher, timeout).await);
 }
 
 fn revoke_unpaired_client(args: &PairStreamArgs) {
@@ -200,9 +210,7 @@ async fn run_pair_noise(
         host_name: host_name.to_owned(),
     };
     let (mut noise, msg2_bytes) = responder.write_msg2(&msg2)?;
-    tokio::time::timeout(step_timeout, send_binary(ws, msg2_bytes))
-        .await
-        .map_err(|_| HostError::Core(CoreError::Timeout("sending pair msg2")))??;
+    send_binary_timeout(ws, msg2_bytes, step_timeout).await?;
 
     let ack_cipher = recv_binary(ws, step_timeout).await?;
     let ack_plain = noise.decrypt(&ack_cipher)?;
@@ -231,7 +239,7 @@ async fn send_pair_error(
     let Ok(cipher) = noise.encrypt(&plain) else {
         return;
     };
-    drop(tokio::time::timeout(timeout, send_binary(ws, cipher)).await);
+    drop(send_binary_timeout(ws, cipher, timeout).await);
 }
 
 async fn close_pair_ws(ws: &mut WsStream, timeout: Duration) {

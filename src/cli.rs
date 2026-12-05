@@ -5,15 +5,18 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use herdr_relay_connect::{
-    ConnectConfig, run_connect_add, run_connect_dial, run_connect_rm, run_connect_status,
+    ConnectConfig, run_connect_add, run_connect_dial, run_connect_rename, run_connect_rm,
+    run_connect_status,
 };
 use herdr_relay_core::logging::{LogConfig, env_flag_true};
 use herdr_relay_core::storage::{
     config_dir, connect_log_path, daemon_socket_path, host_log_path, relay_log_path, state_dir,
 };
-use herdr_relay_core::types::{BindingId, SecretString};
+use herdr_relay_core::types::{BindingId, SecretString, SpkiFingerprint};
 use herdr_relay_core::ws::{WsHeartbeatConfig, WsLimits};
-use herdr_relay_host::cli::{run_host_login, run_host_rename, run_host_revoke, run_host_status};
+use herdr_relay_host::cli::{
+    run_host_login, run_host_rename, run_host_revoke, run_host_status, run_host_stop,
+};
 use herdr_relay_host::config::{
     HostCliConfig, HostDaemonConfig, HostLoginArgs, HostRenameArgs, HostRevokeArgs, HostStatusArgs,
 };
@@ -28,10 +31,10 @@ const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8787";
 const DEFAULT_CODE_TTL: Duration = Duration::from_secs(600);
 const DEFAULT_UNCOMMITTED_PAIR_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(25);
-const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
-const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(60);
+const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_WS_FRAME_BYTES: usize = 128 * 1024;
 const DEFAULT_STREAM_BUFFER_BYTES: usize = 512 * 1024;
 const DEFAULT_MAX_PENDING_CODES_PER_HOST: usize = 10;
@@ -42,13 +45,18 @@ const DEFAULT_REGISTER_FAILURES_PER_IP_PER_MIN: u32 = 10;
 const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_CERT_RENEW_BEFORE_SECS: i64 = 30 * 86_400;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_UNBIND_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_LOG_MAX_FILES: usize = 5;
 const ENV_LOG_NO_STDERR: &str = "HERDR_RELAY_LOG_NO_STDERR";
+const ENV_PING_INTERVAL_MS: &str = "HERDR_RELAY_PING_INTERVAL_MS";
+const ENV_PONG_TIMEOUT_MS: &str = "HERDR_RELAY_PONG_TIMEOUT_MS";
+const ENV_RECONNECT_INITIAL_MS: &str = "HERDR_RELAY_RECONNECT_INITIAL_MS";
+const ENV_RECONNECT_MAX_MS: &str = "HERDR_RELAY_RECONNECT_MAX_MS";
+const ENV_STREAM_TIMEOUT_MS: &str = "HERDR_RELAY_STREAM_TIMEOUT_MS";
 const DIAL_ERROR_EXIT_CODE: u8 = 255;
 
 #[derive(Debug, Parser)]
@@ -152,6 +160,8 @@ enum HostCommand {
     Status(HostStatusCliArgs),
     #[command(about = "Revoke client authorizations, relays, or pending pairing codes")]
     Revoke(HostRevokeCliArgs),
+    #[command(about = "Stop the running host background daemon")]
+    Stop,
     #[command(about = "Run the host background daemon in the foreground")]
     Daemon,
 }
@@ -174,6 +184,13 @@ struct HostLoginCliArgs {
         help = "Custom host display name (defaults to local hostname)"
     )]
     name: Option<String>,
+    #[arg(
+        long,
+        value_name = "SHA256_HEX",
+        env = "HERDR_RELAY_TRUST_FP",
+        help = "Pin the relay SPKI SHA-256 fingerprint non-interactively"
+    )]
+    trust_fp: Option<String>,
     #[arg(long, help = "Output pairing result as JSON")]
     json: bool,
 }
@@ -220,6 +237,8 @@ enum ConnectCommand {
     Add(ConnectAddCliArgs),
     #[command(about = "Show relay-managed machines and hc connection states")]
     Status(ConnectStatusCliArgs),
+    #[command(about = "Rename a relay-managed machine in hc and local bindings")]
+    Rename(ConnectRenameCliArgs),
     #[command(about = "Remove a relay-managed machine binding")]
     Rm(ConnectRmCliArgs),
     #[command(hide = true, about = "Internal E2EE stream dialer invoked by hc --via")]
@@ -244,6 +263,16 @@ struct ConnectAddCliArgs {
 #[derive(Debug, Args)]
 struct ConnectStatusCliArgs {
     #[arg(long, help = "Output status as JSON")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ConnectRenameCliArgs {
+    #[arg(value_name = "OLD_NAME", help = "Existing machine name")]
+    old_name: String,
+    #[arg(value_name = "NEW_NAME", help = "New machine name")]
+    new_name: String,
+    #[arg(long, help = "Output rename result as JSON")]
     json: bool,
 }
 
@@ -293,8 +322,20 @@ fn finish(result: Result<(), String>) -> ExitCode {
     }
 }
 
+fn env_duration_ms(name: &str, default: Duration, min_ms: u64, max_ms: u64) -> Duration {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    let Ok(parsed) = raw.trim().parse::<u64>() else {
+        return default;
+    };
+    Duration::from_millis(parsed.clamp(min_ms, max_ms))
+}
+
 fn default_heartbeat() -> WsHeartbeatConfig {
-    WsHeartbeatConfig::new(DEFAULT_PING_INTERVAL, DEFAULT_PONG_TIMEOUT)
+    let ping_interval = env_duration_ms(ENV_PING_INTERVAL_MS, DEFAULT_PING_INTERVAL, 200, 120_000);
+    let pong_timeout = env_duration_ms(ENV_PONG_TIMEOUT_MS, DEFAULT_PONG_TIMEOUT, 200, 120_000);
+    WsHeartbeatConfig::new(ping_interval, pong_timeout)
 }
 
 fn default_ws_limits() -> WsLimits {
@@ -354,7 +395,12 @@ fn build_relay_config(args: ServeArgs) -> Result<RelayConfig, String> {
         tls_mode,
         code_ttl: DEFAULT_CODE_TTL,
         uncommitted_pair_ttl: DEFAULT_UNCOMMITTED_PAIR_TTL,
-        stream_timeout: DEFAULT_STREAM_TIMEOUT,
+        stream_timeout: env_duration_ms(
+            ENV_STREAM_TIMEOUT_MS,
+            DEFAULT_STREAM_TIMEOUT,
+            500,
+            120_000,
+        ),
         heartbeat: default_heartbeat(),
         max_ws_frame_bytes: DEFAULT_MAX_WS_FRAME_BYTES,
         stream_buffer_bytes: DEFAULT_STREAM_BUFFER_BYTES,
@@ -392,14 +438,22 @@ fn build_host_daemon_config() -> Result<HostDaemonConfig, String> {
     let state = state_dir().map_err(|err| err.to_string())?;
     let socket_path = daemon_socket_path(&dir);
     let log = build_log_config(host_log_path(&state), !env_flag_true(ENV_LOG_NO_STDERR));
+    let reconnect_initial = env_duration_ms(
+        ENV_RECONNECT_INITIAL_MS,
+        DEFAULT_RECONNECT_INITIAL,
+        50,
+        60_000,
+    );
+    let reconnect_max = env_duration_ms(ENV_RECONNECT_MAX_MS, DEFAULT_RECONNECT_MAX, 200, 300_000)
+        .max(reconnect_initial);
     Ok(HostDaemonConfig {
         config_dir: dir,
         socket_path,
         log,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         heartbeat: default_heartbeat(),
-        reconnect_initial: DEFAULT_RECONNECT_INITIAL,
-        reconnect_max: DEFAULT_RECONNECT_MAX,
+        reconnect_initial,
+        reconnect_max,
         ws_limits: default_ws_limits(),
         pair_handshake_timeout: DEFAULT_PAIR_TIMEOUT,
         pair_commit_timeout: DEFAULT_PAIR_TIMEOUT,
@@ -477,20 +531,29 @@ fn execute_relay_status(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn execute_host_login(login: HostLoginCliArgs) -> Result<(), String> {
+    let config = build_host_cli_config()?;
+    let trust_fp = login
+        .trust_fp
+        .as_deref()
+        .map(SpkiFingerprint::parse_hex)
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    let request = HostLoginArgs {
+        relay_url: login.relay_url,
+        access_token: login.token.map(SecretString::new),
+        name: login.name,
+        trust_fp,
+        json: login.json,
+    };
+    run_host_login(&config, request)
+        .await
+        .map_err(|err| err.to_string())
+}
+
 async fn execute_host(args: HostArgs) -> Result<(), String> {
     match args.command {
-        HostCommand::Login(login) => {
-            let config = build_host_cli_config()?;
-            let request = HostLoginArgs {
-                relay_url: login.relay_url,
-                access_token: login.token.map(SecretString::new),
-                name: login.name,
-                json: login.json,
-            };
-            run_host_login(&config, request)
-                .await
-                .map_err(|err| err.to_string())
-        }
+        HostCommand::Login(login) => execute_host_login(login).await,
         HostCommand::Rename(rename) => {
             let config = build_host_cli_config()?;
             let request = HostRenameArgs {
@@ -520,6 +583,10 @@ async fn execute_host(args: HostArgs) -> Result<(), String> {
                 .await
                 .map_err(|err| err.to_string())
         }
+        HostCommand::Stop => {
+            let config = build_host_cli_config()?;
+            run_host_stop(&config).await.map_err(|err| err.to_string())
+        }
         HostCommand::Daemon => {
             let config = build_host_daemon_config()?;
             run_daemon_until_signal(config)
@@ -534,6 +601,7 @@ async fn execute_connect(args: ConnectArgs) -> ExitCode {
         ConnectCommand::Dial(dial) => execute_connect_dial(dial).await,
         ConnectCommand::Add(add) => finish(execute_connect_add(add).await),
         ConnectCommand::Status(status) => finish(execute_connect_status(status).await),
+        ConnectCommand::Rename(rename) => finish(execute_connect_rename(rename).await),
         ConnectCommand::Rm(rm) => finish(execute_connect_rm(rm).await),
     }
 }
@@ -556,6 +624,15 @@ async fn execute_connect_add(args: ConnectAddCliArgs) -> Result<(), String> {
 async fn execute_connect_status(args: ConnectStatusCliArgs) -> Result<(), String> {
     let config = build_connect_config()?;
     let output = run_connect_status(&config, args.json)
+        .await
+        .map_err(|err| err.to_string())?;
+    println!("{output}");
+    Ok(())
+}
+
+async fn execute_connect_rename(args: ConnectRenameCliArgs) -> Result<(), String> {
+    let config = build_connect_config()?;
+    let output = run_connect_rename(&config, &args.old_name, &args.new_name, args.json)
         .await
         .map_err(|err| err.to_string())?;
     println!("{output}");

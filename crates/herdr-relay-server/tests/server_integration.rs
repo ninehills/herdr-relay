@@ -14,7 +14,7 @@ use herdr_relay_core::logging::LogConfig;
 use herdr_relay_core::protocol::{
     ClientStreamMsg, ClientStreamServerMsg, HostControlMsg, HostStreamMsg, HostStreamServerMsg,
     PATH_CLIENT_STREAM, PATH_HOST_CONTROL, PATH_PAIR, PairClientMsg, PairServerMsg,
-    ServerControlMsg, StreamKind, host_stream_path,
+    ServerControlMsg, StreamKind, WS_CLOSE_CLIENT_REVOKED, host_stream_path,
 };
 use herdr_relay_core::storage::{
     relay_access_token_path, relay_log_path, relay_state_path, relay_tls_dir,
@@ -24,8 +24,8 @@ use herdr_relay_core::types::{
     ClientId, HostId, KeyBytes32, SecretBytes32, SecretString, SpkiFingerprint, StreamId,
 };
 use herdr_relay_core::ws::{
-    WsHeartbeatConfig, WsLimits, WsStream, WsTransport, connect_wss, recv_binary, recv_json,
-    send_binary, send_json,
+    WsHeartbeatConfig, WsLimits, WsStream, WsTransport, close_frame, connect_wss, recv_binary,
+    recv_json, send_binary, send_json,
 };
 use herdr_relay_server::config::{
     DEFAULT_CERT_RENEW_BEFORE_SECS, DEFAULT_MAX_PENDING_CODES_PER_HOST, DEFAULT_MAX_WS_FRAME_BYTES,
@@ -1042,6 +1042,166 @@ async fn heartbeat_pong_timeout_closes_stalled_control_ws() -> TestResult {
         &mut control_ws,
         Duration::from_millis(200),
         "control WS must close when pong times out",
+    )
+    .await?;
+    relay.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_forwards_custom_close_code_from_host_to_client() -> TestResult {
+    let tmp = TempDir::new()?;
+    let relay = RunningRelay::start(test_config(tmp.path(), RelayTlsMode::Auto)).await?;
+    let host = TestHostIdentity::generate()?;
+    let mut control_ws = register_host(&relay, &host).await?;
+    let (client, _pc, _ph) = pair_client(&relay, &mut control_ws, true).await?;
+
+    let (mut data_c, mut data_h) = open_data_stream(&relay, &mut control_ws, &client).await?;
+    data_h
+        .send(close_frame(WS_CLOSE_CLIENT_REVOKED, "client_revoked"))
+        .await?;
+
+    let err = recv_binary(&mut data_c, TEST_TIMEOUT).await;
+    ensure(
+        matches!(
+            err,
+            Err(herdr_relay_core::error::CoreError::ClosedWithCode {
+                code: WS_CLOSE_CLIENT_REVOKED,
+                ..
+            })
+        ),
+        &format!("expected ClosedWithCode(4003), got {err:?}"),
+    )?;
+    relay.shutdown().await;
+    Ok(())
+}
+
+async fn send_backpressure_chunks(
+    mut data_h: WsStream,
+    chunk_count: usize,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+) -> TestResult {
+    for idx in 0..chunk_count {
+        let byte = u8::try_from(idx % 251).unwrap_or(0);
+        if send_binary(&mut data_h, vec![byte; 32 * 1024])
+            .await
+            .is_err()
+        {
+            return Err(test_err("host send failed under backpressure"));
+        }
+    }
+    drop(done_rx.await);
+    drop(data_h.close(None).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backpressure_pauses_sender_heartbeat_without_timeout() -> TestResult {
+    let tmp = TempDir::new()?;
+    let mut cfg = test_config(tmp.path(), RelayTlsMode::Auto);
+    cfg.stream_buffer_bytes = 32 * 1024;
+    cfg.heartbeat = WsHeartbeatConfig::new(Duration::from_millis(60), Duration::from_millis(120));
+    let relay = RunningRelay::start(cfg).await?;
+    let host = TestHostIdentity::generate()?;
+    let mut control_ws = register_host(&relay, &host).await?;
+    let (client, _pc, _ph) = pair_client(&relay, &mut control_ws, true).await?;
+
+    let (mut data_c, data_h) = open_data_stream(&relay, &mut control_ws, &client).await?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let chunk_count = 256_usize;
+    let sender = tokio::spawn(send_backpressure_chunks(data_h, chunk_count, done_rx));
+
+    // Read across >250ms (> ping_interval + pong_timeout) while keeping client queue drain < pong_timeout.
+    for idx in 0..chunk_count {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let received = recv_binary(&mut data_c, TEST_TIMEOUT).await?;
+        let expected = u8::try_from(idx % 251).unwrap_or(0);
+        ensure(
+            received.len() == 32 * 1024 && received.iter().all(|&b| b == expected),
+            "backpressured chunk corrupted or dropped",
+        )?;
+    }
+    let _sent = done_tx.send(());
+    sender.await??;
+    relay.shutdown().await;
+    Ok(())
+}
+
+async fn assert_reconcile_reports_missing(
+    control_ws: &mut WsStream,
+    active_client_ids: Vec<ClientId>,
+    expected_missing: &[ClientId],
+) -> TestResult {
+    send_json(control_ws, &HostControlMsg::Reconcile { active_client_ids }).await?;
+    let rec_msg: ServerControlMsg = recv_json(control_ws, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(
+            rec_msg,
+            ServerControlMsg::Reconciled { ref missing_client_ids }
+                if missing_client_ids.as_slice() == expected_missing
+        ),
+        &format!("expected Reconciled with missing clients, got {rec_msg:?}"),
+    )
+}
+
+#[tokio::test]
+async fn stream_timeout_triggers_control_liveness_probe_and_reconcile_reports_missing() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let mut cfg = test_config(tmp.path(), RelayTlsMode::Auto);
+    cfg.stream_timeout = Duration::from_millis(120);
+    cfg.heartbeat = WsHeartbeatConfig::new(Duration::from_secs(30), Duration::from_millis(150));
+    let relay = RunningRelay::start(cfg).await?;
+    let host = TestHostIdentity::generate()?;
+    let mut control_ws = register_host(&relay, &host).await?;
+    let (client, _pc, _ph) = pair_client(&relay, &mut control_ws, true).await?;
+
+    let ghost_cid = ClientId::generate()?;
+    assert_reconcile_reports_missing(
+        &mut control_ws,
+        vec![client.client_id.clone(), ghost_cid.clone()],
+        &[ghost_cid],
+    )
+    .await?;
+
+    let mut client_ws = connect_endpoint(&relay, PATH_CLIENT_STREAM).await?;
+    send_json(
+        &mut client_ws,
+        &ClientStreamMsg::Auth {
+            host_id: client.host_id.clone(),
+            client_id: client.client_id.clone(),
+            reconnect_token: client.reconnect_token.clone(),
+        },
+    )
+    .await?;
+    let open_msg: ServerControlMsg = recv_json(&mut control_ws, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(open_msg, ServerControlMsg::OpenStream { .. }),
+        "expected OpenStream",
+    )?;
+    // Do not poll control_ws while StreamTimeout triggers ProbeLiveness and its Pong times out.
+    let timeout_resp: ClientStreamServerMsg = recv_json(&mut client_ws, TEST_TIMEOUT).await?;
+    ensure(
+        matches!(
+            timeout_resp,
+            ClientStreamServerMsg::Error {
+                code: ErrorCode::StreamTimeout,
+                ..
+            }
+        ),
+        "expected stream_timeout",
+    )?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let probe_ping = tokio::time::timeout(Duration::from_millis(200), control_ws.next()).await?;
+    ensure(
+        matches!(probe_ping, Some(Ok(Message::Ping(_)))),
+        "StreamTimeout must trigger immediate ProbeLiveness Ping on control_ws",
+    )?;
+    expect_ws_closed(
+        &mut control_ws,
+        Duration::from_millis(200),
+        "unresponsive control_ws must close after liveness probe timeout",
     )
     .await?;
     relay.shutdown().await;

@@ -344,6 +344,7 @@ async fn host_login_named_json(
             relay_url: relay_url.to_owned(),
             access_token: token,
             name: name.map(str::to_owned),
+            trust_fp: None,
             json: true,
         },
         io,
@@ -526,6 +527,17 @@ fn write_hc_shim(dir: &Path) -> TestResult<PathBuf> {
            printf '{{\"name\":\"%s\",\"state\":\"connected\",\"via\":true,\"target\":\"%s\",\"id\":\"0123456789abcdef0123456789abcdef\",\"host\":\"%s\",\"version\":\"0.1.23\"}}' \"$NAME\" \"$VIA\" \"$NAME\" > \"$MDIR/$NAME.json\"\n\
            printf '{{\"name\":\"%s\",\"via\":true,\"target\":\"%s\",\"id\":\"0123456789abcdef0123456789abcdef\",\"host\":\"%s\",\"version\":\"0.1.23\"}}\\n' \"$NAME\" \"$VIA\" \"$NAME\"\n\
            exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"rename\" ]; then\n\
+           OLD=\"$3\"\n\
+           NEW=\"$4\"\n\
+           if [ -f \"$MDIR/$OLD.json\" ]; then\n\
+             sed \"s/\\\"name\\\":\\\"$OLD\\\"/\\\"name\\\":\\\"$NEW\\\"/\" \"$MDIR/$OLD.json\" > \"$MDIR/$NEW.json\"\n\
+             rm -f \"$MDIR/$OLD.json\"\n\
+             printf '{{\"name\":\"%s\"}}\\n' \"$NEW\"\n\
+             exit 0\n\
+           fi\n\
+           exit 4\n\
          fi\n\
          if [ \"$1\" = \"machine\" ] && [ \"$2\" = \"rm\" ]; then\n\
            NAME=\"$3\"\n\

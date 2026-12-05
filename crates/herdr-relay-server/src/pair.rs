@@ -6,7 +6,7 @@ use herdr_relay_core::crypto::{random_b64url, sha256_hex};
 use herdr_relay_core::error::ErrorCode;
 use herdr_relay_core::protocol::{PairClientMsg, PairServerMsg, StreamKind};
 use herdr_relay_core::types::{ClientId, HostId, SecretString, StreamId};
-use herdr_relay_core::ws::{WsStream, recv_json, send_json};
+use herdr_relay_core::ws::{WsStream, recv_json, send_json_timeout};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -24,7 +24,11 @@ pub(super) async fn handle_pair(
         .info("relay.pair", "pair_attempt", &[("peer", &client_ip)]);
 
     let Some((host_id, code_hash)) = accept_pair_request(&mut ws, &state, client_ip).await else {
-        drop(ws.send(Message::Close(None)).await);
+        let close_timeout = state
+            .config()
+            .stream_timeout
+            .min(state.config().heartbeat.pong_timeout);
+        drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
         return;
     };
 
@@ -37,13 +41,21 @@ pub(super) async fn handle_pair(
             ErrorCode::HostOffline,
             "host is offline",
         );
-        send_pair_error(&mut ws, ErrorCode::HostOffline, "host is offline").await;
-        drop(ws.send(Message::Close(None)).await);
+        send_pair_error(&mut ws, &state, ErrorCode::HostOffline, "host is offline").await;
+        let close_timeout = state
+            .config()
+            .stream_timeout
+            .min(state.config().heartbeat.pong_timeout);
+        drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
         return;
     };
 
     let Some(setup) = generate_pair_credentials(client_ip, host_id, code_hash) else {
-        drop(ws.send(Message::Close(None)).await);
+        let close_timeout = state
+            .config()
+            .stream_timeout
+            .min(state.config().heartbeat.pong_timeout);
+        drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
         return;
     };
 
@@ -89,8 +101,12 @@ async fn reject_failed_pair(
 ) {
     cleanup_failed_pair(state, &setup.stream_id, &setup.host_id, &setup.client_id);
     log_pair_rejected(state, setup.peer, setup.host_id.as_str(), code, reason);
-    send_pair_error(ws, code, reason).await;
-    drop(tokio::time::timeout(state.config().stream_timeout, ws.send(Message::Close(None))).await);
+    send_pair_error(ws, state, code, reason).await;
+    let close_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(tokio::time::timeout(close_timeout, ws.send(Message::Close(None))).await);
 }
 
 async fn establish_pair_host_stream(
@@ -125,6 +141,9 @@ async fn establish_pair_host_stream(
     match await_host_stream(host_ws_rx, stream_timeout, cancel_rx, shutdown_rx).await {
         Ok(stream) => Some(stream),
         Err(code) => {
+            if code == ErrorCode::StreamTimeout {
+                drop(host_tx.try_send(HostControlCommand::ProbeLiveness));
+            }
             reject_failed_pair(
                 ws,
                 state,
@@ -204,7 +223,14 @@ async fn finish_pair_bridge(
         client_id: ctx.client_id.clone(),
         reconnect_token: ctx.reconnect_token,
     };
-    if send_json(&mut ws, &ready).await.is_err() {
+    let send_timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    if send_json_timeout(&mut ws, &ready, send_timeout)
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -284,12 +310,16 @@ fn cleanup_failed_pair(
     state.record_pair_failure(Some(host_id));
 }
 
-async fn send_pair_error(ws: &mut WsStream, code: ErrorCode, message: &str) {
+async fn send_pair_error(ws: &mut WsStream, state: &RelayState, code: ErrorCode, message: &str) {
     let msg = PairServerMsg::Error {
         code,
         message: message.to_owned(),
     };
-    drop(send_json(ws, &msg).await);
+    let timeout = state
+        .config()
+        .stream_timeout
+        .min(state.config().heartbeat.pong_timeout);
+    drop(send_json_timeout(ws, &msg, timeout).await);
 }
 
 async fn reject_pair_request(
@@ -301,7 +331,7 @@ async fn reject_pair_request(
     reason: &str,
 ) {
     log_pair_rejected(state, peer, host_id, code, reason);
-    send_pair_error(ws, code, reason).await;
+    send_pair_error(ws, state, code, reason).await;
 }
 
 async fn consume_and_validate_code(

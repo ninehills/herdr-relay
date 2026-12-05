@@ -10,10 +10,13 @@ use herdr_relay_core::crypto::{
 };
 use herdr_relay_core::error::ErrorCode;
 use herdr_relay_core::protocol::{
-    HostControlMsg, ServerControlMsg, StreamKind, is_valid_wire_host_name,
+    HostControlMsg, ServerControlMsg, StreamKind, WS_CLOSE_SESSION_REPLACED,
+    is_valid_wire_host_name,
 };
 use herdr_relay_core::types::{ClientId, HostId, KeyBytes32, SecretString};
-use herdr_relay_core::ws::{HeartbeatAction, HeartbeatState, WsStream, recv_json, send_json};
+use herdr_relay_core::ws::{
+    HeartbeatAction, HeartbeatState, WsStream, close_frame, close_going_away, recv_json, send_json,
+};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -58,7 +61,12 @@ pub(super) async fn handle_host_control(
 
     let reason = run_control_loop(&mut ws, &state, &host_id, &mut cmd_rx, &mut shutdown_rx).await;
     log_host_disconnected(&state, &host_id, client_ip, reason, connected_at);
-    let _ = send_control_frame(&mut ws, Message::Close(None), write_timeout).await;
+    let close_msg = match reason {
+        "replaced" => close_frame(WS_CLOSE_SESSION_REPLACED, "session_replaced"),
+        "shutdown" => close_going_away("server_shutdown"),
+        _ => Message::Close(None),
+    };
+    let _ = send_control_frame(&mut ws, close_msg, write_timeout).await;
 }
 
 fn log_host_disconnected(
@@ -116,11 +124,13 @@ async fn send_control_error(
     ws: &mut WsStream,
     code: ErrorCode,
     message: &str,
+    client_id: Option<ClientId>,
     write_timeout: Duration,
 ) -> bool {
     let msg = ServerControlMsg::Error {
         code,
         message: message.to_owned(),
+        client_id,
     };
     send_control_json(ws, &msg, write_timeout).await
 }
@@ -162,6 +172,7 @@ async fn authenticate_host(
             ws,
             ErrorCode::RateLimited,
             "too many failed registrations",
+            None,
             write_timeout,
         )
         .await;
@@ -199,6 +210,7 @@ async fn complete_host_registration(
             ws,
             ErrorCode::AuthFailed,
             "expected register message",
+            None,
             write_timeout,
         )
         .await;
@@ -221,7 +233,7 @@ async fn complete_host_registration(
             ErrorCode::AuthFailed,
             reason,
         );
-        let _ = send_control_error(ws, ErrorCode::AuthFailed, reason, write_timeout).await;
+        let _ = send_control_error(ws, ErrorCode::AuthFailed, reason, None, write_timeout).await;
         return None;
     }
 
@@ -251,9 +263,14 @@ async fn record_and_persist_host(
                 code,
                 "host_auth_pk mismatch for host_id",
             );
-            let _ =
-                send_control_error(ws, code, "host_auth_pk mismatch for host_id", write_timeout)
-                    .await;
+            let _ = send_control_error(
+                ws,
+                code,
+                "host_auth_pk mismatch for host_id",
+                None,
+                write_timeout,
+            )
+            .await;
             return None;
         }
     };
@@ -269,6 +286,7 @@ async fn record_and_persist_host(
             ws,
             ErrorCode::AuthFailed,
             "failed to persist host state",
+            None,
             write_timeout,
         )
         .await;
@@ -322,7 +340,7 @@ async fn run_control_loop(
                 }
             }
             cmd = cmd_rx.recv() => {
-                if let Some(reason) = handle_outbound_cmd(ws, state, host_id, cmd).await {
+                if let Some(reason) = handle_outbound_cmd(ws, state, host_id, cmd, &mut heartbeat).await {
                     return reason;
                 }
             }
@@ -373,40 +391,52 @@ async fn handle_outbound_cmd(
     state: &RelayState,
     host_id: &HostId,
     cmd: Option<HostControlCommand>,
+    heartbeat: &mut HeartbeatState,
 ) -> Option<&'static str> {
-    let Some(HostControlCommand::OpenStream {
-        stream_id,
-        host_stream_token,
-        kind,
-        client_id,
-        code_hash,
-    }) = cmd
-    else {
-        return Some("replaced");
-    };
-    let kind_str = stream_kind_label(kind);
-    state.logger().info(
-        "relay.control",
-        "open_stream_dispatched",
-        &[
-            ("host_id", host_id),
-            ("client_id", &client_id),
-            ("stream_id", &stream_id),
-            ("kind", &kind_str),
-        ],
-    );
-    let msg = ServerControlMsg::OpenStream {
-        stream_id,
-        host_stream_token,
-        kind,
-        client_id,
-        code_hash,
-    };
+    let cmd = cmd?;
     let write_timeout = state.config().heartbeat.pong_timeout;
-    if send_control_json(ws, &msg, write_timeout).await {
-        None
-    } else {
-        Some("outbound_send_failed")
+    match cmd {
+        HostControlCommand::Replaced => Some("replaced"),
+        HostControlCommand::ProbeLiveness => {
+            let probe_timeout = write_timeout.min(Duration::from_secs(5));
+            if heartbeat.trigger_probe(probe_timeout)
+                && !send_control_frame(ws, Message::Ping(Bytes::new()), probe_timeout).await
+            {
+                return Some("heartbeat_send_failed");
+            }
+            None
+        }
+        HostControlCommand::OpenStream {
+            stream_id,
+            host_stream_token,
+            kind,
+            client_id,
+            code_hash,
+        } => {
+            let kind_str = stream_kind_label(kind);
+            state.logger().info(
+                "relay.control",
+                "open_stream_dispatched",
+                &[
+                    ("host_id", host_id),
+                    ("client_id", &client_id),
+                    ("stream_id", &stream_id),
+                    ("kind", &kind_str),
+                ],
+            );
+            let msg = ServerControlMsg::OpenStream {
+                stream_id,
+                host_stream_token,
+                kind,
+                client_id,
+                code_hash,
+            };
+            if send_control_json(ws, &msg, write_timeout).await {
+                None
+            } else {
+                Some("outbound_send_failed")
+            }
+        }
     }
 }
 
@@ -453,6 +483,7 @@ async fn handle_host_text_msg(
             ws,
             ErrorCode::AuthFailed,
             "invalid control message",
+            None,
             write_timeout,
         )
         .await;
@@ -474,18 +505,17 @@ async fn dispatch_host_control_msg(
                 ws,
                 ErrorCode::AuthFailed,
                 "already registered",
+                None,
                 write_timeout,
             )
             .await;
             Some("protocol_error")
         }
         HostControlMsg::RenameHost { host_name } => {
-            handle_rename_host(state, host_id, &host_name).await;
-            None
+            handle_rename_host(ws, state, host_id, &host_name, write_timeout).await
         }
         HostControlMsg::Reconcile { active_client_ids } => {
-            handle_reconcile(state, host_id, &active_client_ids).await;
-            None
+            handle_reconcile(ws, state, host_id, &active_client_ids, write_timeout).await
         }
         HostControlMsg::IssueCode => handle_issue_code(ws, state, host_id, write_timeout).await,
         HostControlMsg::PairCommit { client_id } => {
@@ -507,39 +537,72 @@ async fn dispatch_host_control_msg(
     }
 }
 
-async fn handle_rename_host(state: &RelayState, host_id: &HostId, host_name: &str) {
+async fn handle_rename_host(
+    ws: &mut WsStream,
+    state: &RelayState,
+    host_id: &HostId,
+    host_name: &str,
+    write_timeout: Duration,
+) -> Option<&'static str> {
     if !is_valid_wire_host_name(host_name) {
         state.logger().warn(
             "relay.control",
             "host_rename_rejected",
             &[("host_id", host_id), ("reason", &"invalid_host_name")],
         );
-        return;
+        let sent = send_control_error(
+            ws,
+            ErrorCode::AuthFailed,
+            "invalid host_name",
+            None,
+            write_timeout,
+        )
+        .await;
+        return (!sent).then_some("outbound_send_failed");
     }
-    if !state.rename_host(host_id, host_name) {
-        return;
-    }
-    if let Err(err) = state.persist_state().await {
-        state.logger().error(
+    if state.rename_host(host_id, host_name) {
+        if let Err(err) = state.persist_state().await {
+            state.logger().error(
+                "relay.control",
+                "host_rename_persist_failed",
+                &[("host_id", host_id), ("err", &err)],
+            );
+            let _ = send_control_error(
+                ws,
+                ErrorCode::AuthFailed,
+                "failed to persist host_name",
+                None,
+                write_timeout,
+            )
+            .await;
+            return Some("persist_failed");
+        }
+        state.logger().info(
             "relay.control",
-            "host_rename_persist_failed",
-            &[("host_id", host_id), ("err", &err)],
+            "host_renamed",
+            &[("host_id", host_id), ("host_name", &host_name)],
         );
-        return;
     }
-    state.logger().info(
-        "relay.control",
-        "host_renamed",
-        &[("host_id", host_id), ("host_name", &host_name)],
-    );
+    let reply = ServerControlMsg::HostRenamed {
+        host_name: host_name.to_owned(),
+    };
+    let sent = send_control_json(ws, &reply, write_timeout).await;
+    (!sent).then_some("outbound_send_failed")
 }
 
-async fn handle_reconcile(state: &RelayState, host_id: &HostId, active_client_ids: &[ClientId]) {
+async fn handle_reconcile(
+    ws: &mut WsStream,
+    state: &RelayState,
+    host_id: &HostId,
+    active_client_ids: &[ClientId],
+    write_timeout: Duration,
+) -> Option<&'static str> {
     let outcome = state.reconcile_host(host_id, active_client_ids);
     if outcome.persisted_changed {
         drop(state.persist_state().await);
     }
     let active_count = active_client_ids.len();
+    let missing_count = outcome.missing_client_ids.len();
     state.logger().info(
         "relay.control",
         "reconcile",
@@ -547,9 +610,15 @@ async fn handle_reconcile(state: &RelayState, host_id: &HostId, active_client_id
             ("host_id", host_id),
             ("active_count", &active_count),
             ("revoked_count", &outcome.revoked_count),
+            ("missing_count", &missing_count),
             ("cancelled_streams", &outcome.cancelled_streams),
         ],
     );
+    let reply = ServerControlMsg::Reconciled {
+        missing_client_ids: outcome.missing_client_ids,
+    };
+    let sent = send_control_json(ws, &reply, write_timeout).await;
+    (!sent).then_some("outbound_send_failed")
 }
 
 async fn handle_revoke_client(state: &RelayState, host_id: &HostId, client_id: &ClientId) {
@@ -608,6 +677,7 @@ async fn handle_issue_code(
                 ws,
                 code,
                 "maximum pending pairing codes reached",
+                None,
                 write_timeout,
             )
             .await
@@ -643,6 +713,7 @@ async fn handle_pair_commit(
                 ws,
                 code,
                 "uncommitted pair not found or expired",
+                Some(client_id.clone()),
                 write_timeout,
             )
             .await;
@@ -663,6 +734,7 @@ async fn handle_pair_commit(
             ws,
             ErrorCode::AuthFailed,
             "failed to persist pair commit",
+            Some(client_id.clone()),
             write_timeout,
         )
         .await;

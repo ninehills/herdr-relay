@@ -13,7 +13,8 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use crate::error::CoreError;
 use crate::tls::build_client_tls_config;
@@ -148,6 +149,31 @@ impl HeartbeatState {
         self.deadline = Instant::now() + self.config.pong_timeout;
         HeartbeatAction::SendPing
     }
+
+    pub fn trigger_probe(&mut self, probe_timeout: Duration) -> bool {
+        let target = Instant::now() + probe_timeout;
+        if self.awaiting_pong {
+            self.deadline = self.deadline.min(target);
+            return false;
+        }
+        self.awaiting_pong = true;
+        self.deadline = target;
+        true
+    }
+}
+
+pub fn close_frame(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Library(code),
+        reason: reason.into(),
+    }))
+}
+
+pub fn close_going_away(reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: reason.into(),
+    }))
 }
 
 pub async fn connect_wss(
@@ -197,6 +223,20 @@ where
     Ok(())
 }
 
+pub async fn send_json_timeout<S, T>(
+    sink: &mut S,
+    msg: &T,
+    timeout: Duration,
+) -> Result<(), CoreError>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    T: Serialize + Sync,
+{
+    tokio::time::timeout(timeout, send_json(sink, msg))
+        .await
+        .map_err(|_| CoreError::Timeout("sending JSON websocket frame"))?
+}
+
 pub async fn send_binary<S>(sink: &mut S, payload: Vec<u8>) -> Result<(), CoreError>
 where
     S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -205,6 +245,31 @@ where
         .await
         .map_err(Box::new)?;
     Ok(())
+}
+
+pub async fn send_binary_timeout<S>(
+    sink: &mut S,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<(), CoreError>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    tokio::time::timeout(timeout, send_binary(sink, payload))
+        .await
+        .map_err(|_| CoreError::Timeout("sending binary websocket frame"))?
+}
+
+fn close_error_from_frame(frame: Option<CloseFrame>) -> CoreError {
+    if let Some(cf) = frame
+        && let CloseCode::Library(code) = cf.code
+    {
+        return CoreError::ClosedWithCode {
+            code,
+            reason: cf.reason.to_string(),
+        };
+    }
+    CoreError::Closed("peer closed websocket")
 }
 
 async fn recv_json_inner<S, T>(ws: &mut S) -> Result<T, CoreError>
@@ -219,7 +284,7 @@ where
             Message::Text(text) => return Ok(serde_json::from_str::<T>(text.as_str())?),
             Message::Ping(data) => ws.send(Message::Pong(data)).await.map_err(Box::new)?,
             Message::Pong(_) => {}
-            Message::Close(_) => return Err(CoreError::Closed("peer closed websocket")),
+            Message::Close(frame) => return Err(close_error_from_frame(frame)),
             Message::Binary(_) | Message::Frame(_) => {
                 return Err(CoreError::InvalidFrame(
                     "expected JSON text frame, received binary frame".to_owned(),
@@ -253,7 +318,7 @@ where
             Message::Binary(data) => return Ok(data),
             Message::Ping(data) => ws.send(Message::Pong(data)).await.map_err(Box::new)?,
             Message::Pong(_) => {}
-            Message::Close(_) => return Err(CoreError::Closed("peer closed websocket")),
+            Message::Close(frame) => return Err(close_error_from_frame(frame)),
             Message::Text(_) | Message::Frame(_) => {
                 return Err(CoreError::InvalidFrame(
                     "expected binary frame, received text frame".to_owned(),

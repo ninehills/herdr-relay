@@ -149,12 +149,12 @@ herdr-relay host login wss://<RELAY_HOST>:8787 --name devbox
 也可在脚本或测试场景显式传入环境变量或 `--token`：
 
 ```bash
-HERDR_RELAY_TOKEN="<ACCESS_TOKEN>" herdr-relay host login wss://<RELAY_HOST>:8787
+HERDR_RELAY_TOKEN="<ACCESS_TOKEN>" HERDR_RELAY_TRUST_FP="<SHA256_HEX>" herdr-relay host login wss://<RELAY_HOST>:8787
 # 或
-herdr-relay host login wss://<RELAY_HOST>:8787 --token "<ACCESS_TOKEN>"
+herdr-relay host login wss://<RELAY_HOST>:8787 --token "<ACCESS_TOKEN>" --trust-fp "<SHA256_HEX>"
 ```
 
-若中继使用自签名证书且首次连接，交互终端会打印完整 64 位 SPKI SHA-256 指纹并请求确认（默认 `N`，非交互终端直接拒绝）：
+首次连接自签名中继时，可通过 `--trust-fp`（或环境变量 `HERDR_RELAY_TRUST_FP`）以非交互方式锁定 SPKI SHA-256 指纹；否则交互终端会打印完整 64 位指纹并请求确认（默认 `N`，非交互终端直接拒绝）。若中继已锁定指纹而传入不匹配的 `--trust-fp`，将直接拒绝并提示先执行 `herdr-relay host revoke --relay <RELAY_URL>`：
 
 ```text
 The authenticity of relay 'wss://203.0.113.10:8787' can't be established.
@@ -203,14 +203,15 @@ herdr-relay host rename prodbox --json
 
   `herdr-relay connect status`、`herdr-relay connect rm` 与 `herdr-relay connect add --replace` 均基于 `binding_id` 追踪本地 `hc` 条目，重命名后状态与管理操作持续生效，不会产生 `detached` 或孤立绑定。
 
-### 查看被控端状态
+### 查看与停止被控端守护进程（`host status` / `host stop`）
 
 ```bash
 herdr-relay host status
 herdr-relay host status --json
+herdr-relay host stop
 ```
 
-输出包含当前主机名与 `HOST ID`、已连接的 Relay 池、TLS 指纹缩略、待消费配对码数量、全部已授权控制端（`CLIENT ID`、在线状态、活跃流数量）以及 `host.log` 路径。
+输出包含当前主机名与 `HOST ID`、守护进程状态（`DAEMON: running (pid ...)` / `stopped`）、已连接的 Relay 池（含 `LAST ERROR` 列）、TLS 指纹缩略、待消费配对码数量、全部已授权控制端（`CLIENT ID`、`connected` / `offline` / `unregistered` 状态、活跃流数量）以及 `host.log` 路径。`host stop` 可通过 IPC 优雅关闭后台守护进程（未运行时幂等返回）。
 
 ### 开机常驻守护进程（`host daemon`）
 
@@ -275,14 +276,15 @@ hc put devbox/<TERM_ID> ./local-file.tar.gz
 hc attach devbox/<TERM_ID>
 ```
 
-### 查看控制端状态
+### 查看状态与重命名（`connect status` / `connect rename`）
 
 ```bash
 herdr-relay connect status
 herdr-relay connect status --json
+herdr-relay connect rename <OLD_NAME> <NEW_NAME> [--json]
 ```
 
-汇总本地绑定凭证与 `hc machine ls` 状态（按 `binding_id` 匹配，使用 `hc machine rename` 改名后仍准确展示最新名称与连接状态），并输出 `connect.log` 路径；若用户曾手动执行过 `hc machine rm`，对应条目状态显示为 `detached`。
+以严格只读方式汇总本地绑定凭证与 `hc machine ls` 状态（按 `binding_id` 匹配，同时展示远端 `HOST` 与 `DETAIL`，使用 `hc machine rename` 改名后仍准确展示最新名称与连接状态）并输出 `connect.log` 路径；若用户曾手动执行 `hc machine rm`，对应条目状态显示为 `detached`，`hc` 不可用时显示 `hc_unavailable`。`connect rename` 可同步修改 `hc` 机器别名与本地 `BindingFile`（并拒绝使用旧别名或非中继托管机器名）。
 
 ---
 
@@ -361,9 +363,10 @@ herdr-relay connect rm devbox
   - `state.json`：持久化中继绑定表（仅存 `host_auth_pk`、`host_name` 与 `reconnect_token` 的 SHA-256 哈希）
   - `logs/relay.log`、`logs/host.log`、`logs/connect.log`：按大小滚动的运行时日志（`0600`）
 
-### 协议与安全规范
+### 协议、安全规范与混沌测试
 
-完整的威胁模型、密码学原语、Wire Protocol v1、E2EE 子帧格式及验收标准见 [spec.md](spec.md)。
+- 完整的威胁模型、密码学原语、Wire Protocol v1、E2EE 子帧格式、`HERDR_RELAY_*_MS` 超时环境变量覆盖及验收标准见 [spec.md](spec.md)。
+- 基于真实容器与真实 `hc` / `herdr-core` 的 Docker 混沌测试可执行 `make chaos`（或 `CHAOS_PYTHON="conda run -n dev python3" make chaos`），详细设计与实测结果见 [chaos/REPORT.md](chaos/REPORT.md)。
 
 ---
 
